@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+"""
+syncmac - 个人文件同步工具 v2.2.0
+========================================
+
+基于 rsync 的高效文件同步工具，专为 macOS 设计。
+
+特性:
+  - 双向同步（通过别名 sb/sbr 切换方向）
+  - 实时进度显示（ANSI 动画）
+  - DOTFILES 模式（仅同步 .* 文件和目录）
+  - 组合目标（kernel, all）
+  - Dry-run 模式（安全预演）
+  - 失败文件显示（rsync code 23）
+
+依赖:
+  - Python 3.8+
+  - rsync（macOS 自带）
+
+@author       Hao Feng (F1)
+@copyright    2020-2026, RDS
+@license      Internal use only
+
+版本历史:
+  v2.2.0 (2026-04-21)
+    - 修复: 进度显示问题
+    - 修复：显示最近同步的 5 个文件名
+    - 修复：一旦开始同步，不再清除前面的输出信息
+    - 改进：使用安全的阶段切换逻辑，确保多行显示正确更新
+    - 修复: DOTFILES 模式目录同步问题
+    - 修复: DOTFILES 模式显示问题
+    - 新增: 目标列表显示功能
+    - 修复: 文件计数和显示问题
+    - 实现：Python 实现完整版
+"""
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+#===============================================================================
+# 配置常量 (CONFIGURATION)
+#===============================================================================
+
+VERSION = "2.2.0"
+DEFAULT_HOME = "fengh"
+DEFAULT_UDIR = "/Users"
+DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
+
+# rsync 默认选项
+# -a: 归档模式（保留权限、时间戳等）
+# -v: 详细输出（显示传输的文件）
+# -K: 保留指向目录的软链接
+# -z: 压缩传输
+# --delete: 删除目标中多余的文件
+# --itemize-changes: 输出每个文件的变更详情
+DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes"
+
+#===============================================================================
+# ANSI 转义码 (ANSI ESCAPE CODES)
+#===============================================================================
+
+class ANSI:
+    """ANSI 转义码常量"""
+    RESET = "\033[0m"
+    CLEAR_LINE = "\033[2K"
+    UP = "\033[1A"
+
+    # 颜色
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    CYAN = "\033[36m"
+    DIM = "\033[2m"
+    BOLD = "\033[1m"
+
+#===============================================================================
+# 进度显示类 (PROGRESS DISPLAY)
+#===============================================================================
+
+class ProgressDisplay:
+    """实时进度显示"""
+
+    SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+    def __init__(self, quiet: bool = False):
+        self.quiet = quiet
+        self.recent_scanned: list[str] = []
+        self.recent_synced: list[str] = []
+        self.scan_count = 0
+        self.sync_count = 0
+        self.lock = threading.Lock()
+        self.spinner_idx = 0
+        self.start_time: Optional[float] = None
+        self._last_display_hash = ""
+        self._lines_printed = 0
+
+    def add_scanned(self, filepath: str) -> None:
+        """添加扫描的文件"""
+        with self.lock:
+            self.recent_scanned.append(filepath)
+            if len(self.recent_scanned) > 5:
+                self.recent_scanned.pop(0)
+            self.scan_count += 1
+
+    def add_synced(self, filepath: str) -> None:
+        """添加同步的文件"""
+        with self.lock:
+            self.recent_synced.append(filepath)
+            if len(self.recent_synced) > 5:
+                self.recent_synced.pop(0)
+            self.sync_count += 1
+
+    def _shorten_path(self, path: str, max_length: int = 60) -> str:
+        """缩短路径显示"""
+        if len(path) <= max_length:
+            return path
+        # 保留文件名，缩短路径
+        parts = path.split("/")
+        filename = parts[-1]
+        available = max_length - len(filename) - 5  # 5 for ".../"
+        if available < 10:
+            return f".../{filename}"
+        # 构建缩短路径
+        result_parts = ["..."]
+        current_length = 4
+        for part in reversed(parts[:-1]):
+            part_len = len(part)
+            if current_length + part_len + 1 > available:
+                break
+            result_parts.insert(1, part)
+            current_length += part_len + 1
+        return "/".join(result_parts) + "/" + filename
+
+    def _get_display_hash(self) -> str:
+        """计算显示内容的哈希，用于检测变化"""
+        recent_scan = "\n".join(self._shorten_path(p) for p in self.recent_scanned[-5:])
+        recent_sync = "\n".join(self._shorten_path(p) for p in self.recent_synced[-5:])
+        return f"{self.scan_count}:{self.sync_count}:{recent_scan}:{recent_sync}"
+
+    def _update_display(self, phase: str, message: str = "") -> None:
+        """更新显示内容（多行格式，但使用安全的清除方式）"""
+        if self.quiet:
+            return
+
+        current_hash = self._get_display_hash()
+        if current_hash == self._last_display_hash and phase == self._last_phase:
+            return  # 内容未变化，不更新
+
+        # 记录是否阶段改变了（在更新 _last_phase 之前检查）
+        phase_changed = (phase != self._last_phase and self._last_phase != "")
+
+        self._last_display_hash = current_hash
+        self._last_phase = phase
+
+        spinner = self.SPINNER_FRAMES[self.spinner_idx % len(self.SPINNER_FRAMES)]
+        self.spinner_idx += 1
+
+        # 构建要显示的行
+        lines = []
+
+        if phase == "scan":
+            lines.append(f"{ANSI.CYAN}{spinner} 正在扫描目录...{ANSI.RESET} ({self.scan_count} 个文件)")
+            if self.recent_scanned:
+                lines.append(f"{ANSI.DIM}  最近扫描:{ANSI.RESET}")
+                for f in self.recent_scanned[-5:]:
+                    lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+
+        elif phase == "sync":
+            elapsed = time.time() - self.start_time if self.start_time else 0
+            speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
+            lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
+            if self.recent_synced:
+                lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
+                for f in self.recent_synced[-5:]:
+                    lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+
+        # 添加额外消息
+        if message:
+            lines.append(message)
+
+        # 打印内容
+        # 如果是同一阶段的更新，使用安全的清除方式
+        if not phase_changed and self._lines_printed > 0:
+            # 只清除我们之前打印的行数（最多 7 行）
+            for _ in range(min(self._lines_printed, 7)):
+                print(f"\033[2K\033[1A", end="", flush=True)
+
+        # 打印所有行
+        for line in lines:
+            print(line)
+
+        # 更新行计数（只在我们控制的范围内）
+        self._lines_printed = min(len(lines), 7)
+
+        sys.stdout.flush()
+
+    def start_scan(self) -> None:
+        """开始扫描阶段"""
+        self.start_time = time.time()
+        self.scan_count = 0
+        self.recent_scanned = []
+        self._lines_printed = 0
+        self._last_phase = ""
+        self._update_display("scan")
+
+    def update_scan(self) -> None:
+        """更新扫描显示"""
+        self._update_display("scan")
+
+    def start_sync(self) -> None:
+        """开始同步阶段"""
+        self.start_time = time.time()
+        self.sync_count = 0
+        self.recent_synced = []
+        # 重置 _lines_printed，不清除之前的输出（如"✓ 扫描完成"）
+        # 在之前的输出下面开始新的显示
+        self._lines_printed = 0
+        self._last_phase = ""
+        self._last_display_hash = ""
+        self._update_display("sync")
+
+    def update_sync(self) -> None:
+        """更新同步显示"""
+        self._update_display("sync")
+
+    def finish_scan(self, total_files: int) -> None:
+        """完成扫描"""
+        if not self.quiet:
+            elapsed = time.time() - (self.start_time or 0)
+            # 打印新行（不清除之前的输出）
+            print()  # 换行
+            print(f"{ANSI.GREEN}✓ 扫描完成{ANSI.RESET} ({total_files} 个文件, {elapsed:.1f}s)")
+
+    def finish_sync(self, total_files: int, transferred: int = 0) -> None:
+        """完成同步"""
+        if not self.quiet:
+            elapsed = time.time() - (self.start_time or 0)
+
+            # 先换行（结束进度显示的 \r 覆盖）
+            print()  # 换行
+
+            if transferred > 0:
+                # 有文件被传输
+                speed = f"{transferred / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
+                print(f"{ANSI.GREEN}✓ 同步完成{ANSI.RESET} ({transferred} 个文件, {elapsed:.1f}s{speed and ', ' + speed})")
+                # 显示最后同步的文件
+                if self.recent_synced:
+                    print(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
+                    for f in self.recent_synced[-5:]:
+                        print(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+            elif total_files > 0:
+                # 检查了文件但没有传输（全部最新）
+                print(f"{ANSI.GREEN}✓ 检查完成{ANSI.RESET} ({total_files} 个文件, 全部最新, {elapsed:.1f}s)")
+                # 显示最后扫描的文件（代替最近同步的文件）
+                files_to_show = self.recent_synced if self.recent_synced else self.recent_scanned
+                if files_to_show:
+                    print(f"{ANSI.DIM}  最近检查:{ANSI.RESET}")
+                    for f in files_to_show[-5:]:
+                        print(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+            else:
+                print(f"{ANSI.GREEN}✓ 完成{ANSI.RESET} ({elapsed:.1f}s)")
+
+#===============================================================================
+# 配置管理 (CONFIGURATION MANAGEMENT)
+#===============================================================================
+
+def get_target_config(target: str, home: str) -> str:
+    """获取目标配置
+
+    返回格式: source_path|destination_path|excludes
+    """
+    configs = {
+        # 单个目标
+        "dot": f"{home}/|{home}|DOTFILES",
+        "doc": f"{home}/Documents|{home}",
+        "init": f"{home}/Init|{home}",
+        "lib": f"{home}/Library|{home}|Mobile Documents",
+        "pic": f"{home}/Pictures|{home}",
+        "res": f"{home}/Research|{home}",
+        "work": f"{home}/Work|{home}",
+        "journal": "JOURNALS|",
+        "movie": "Movies|",
+        "opt": "opt|",
+        "elib": "RDS Library|",
+        "teaching": "Teaching|",
+        "fengh": f"{home}|",
+    }
+    return configs.get(target, "")
+
+
+def get_composite_target(target: str) -> str:
+    """获取组合目标的子目标列表"""
+    composite_targets = {
+        "kernel": "dot doc init lib pic res work",
+        "all": "kernel journal movie opt elib teaching",
+    }
+    return composite_targets.get(target, "")
+
+
+def is_valid_target(target: str) -> bool:
+    """检查目标是否有效"""
+    return bool(get_target_config(target, DEFAULT_HOME) or get_composite_target(target))
+
+
+def list_targets(home: str, udir: str, udisk: str) -> None:
+    """列出所有可用的同步目标"""
+    print(f"{ANSI.CYAN}=== 组合目标 ==={ANSI.RESET}")
+    composite = get_composite_target("kernel")
+    if composite:
+        print(f"  kernel  : {composite}")
+
+    composite = get_composite_target("all")
+    if composite:
+        print(f"  all     : {composite}")
+
+    print()
+    print(f"{ANSI.CYAN}=== 单个目标 ==={ANSI.RESET}")
+    print(f"  {'任务':<10} {'源目录':<45} {'目标目录':<45}")
+    print(f"  {'-'*10} {'-'*45} {'-'*45}")
+
+    targets = [
+        ("dot", f"{udir}/{home}/.*", f"{udisk}/{home}"),
+        ("doc", f"{udir}/{home}/Documents", f"{udisk}/{home}"),
+        ("init", f"{udir}/{home}/Init", f"{udisk}/{home}"),
+        ("lib", f"{udir}/{home}/Library", f"{udisk}/{home} (排除 Mobile Documents)"),
+        ("pic", f"{udir}/{home}/Pictures", f"{udisk}/{home}"),
+        ("res", f"{udir}/{home}/Research", f"{udisk}/{home}"),
+        ("work", f"{udir}/{home}/Work", f"{udisk}/{home}"),
+        ("journal", f"{udir}/JOURNALS", f"{udisk}"),
+        ("movie", f"{udir}/Movies", f"{udisk}"),
+        ("opt", f"{udir}/opt", f"{udisk}"),
+        ("elib", f"{udir}/RDS Library", f"{udisk}"),
+        ("teaching", f"{udir}/Teaching", f"{udisk}"),
+        ("fengh", f"{udir}/{home}", f"{udisk}"),
+    ]
+
+    for name, src, dst in targets:
+        print(f"  {name:<10} {src:<45} {dst:<45}")
+
+#===============================================================================
+# 文件扫描 (FILE SCANNING)
+#===============================================================================
+
+def count_files_in_directory(scan_path: str,
+                             progress: Optional[ProgressDisplay] = None,
+                             excludes: Optional[list[str]] = None) -> int:
+    """统计目录中的文件数量（用于进度显示）"""
+    count = 0
+    excludes = excludes or []
+
+    try:
+        for entry in os.listdir(scan_path):
+            full_path = os.path.join(scan_path, entry)
+
+            # 跳过排除的目录
+            if entry in excludes:
+                continue
+
+            # 跳过 . 和 ..
+            if entry in ('.', '..'):
+                continue
+
+            try:
+                is_symlink = os.path.islink(full_path)
+                is_dir = os.path.isdir(full_path) if not is_symlink else False
+            except (PermissionError, OSError):
+                continue
+
+            if is_symlink or os.path.isfile(full_path):
+                count += 1
+                if progress:
+                    progress.add_scanned(entry)
+            elif is_dir:
+                # 递归统计子目录
+                count += count_files_in_directory(full_path, progress, excludes)
+    except (PermissionError, FileNotFoundError):
+        pass
+
+    return count
+
+
+#===============================================================================
+# DOTFILES 扫描 (DOTFILES SCANNING)
+#===============================================================================
+
+def scan_dotfiles_directory(scan_path: str, base_path: str,
+                           progress: Optional[ProgressDisplay] = None) -> list[str]:
+    """递归扫描 .* 目录，非递归扫描其他目录
+
+    返回: 文件路径列表（相对于 scan_path）
+    """
+    result = []
+
+    try:
+        entries = os.listdir(scan_path)
+    except (PermissionError, FileNotFoundError) as e:
+        return result
+
+    for entry in entries:
+        full_path = os.path.join(scan_path, entry)
+
+        # 计算相对于扫描路径的相对路径（用于 --files-from）
+        rel_path = os.path.relpath(full_path, scan_path)
+        display_path = f"./{rel_path}" if not rel_path.startswith('.') else rel_path
+
+        # 跳过 . 和 ..
+        if entry in ('.', '..'):
+            continue
+
+        # 获取文件信息
+        try:
+            is_symlink = os.path.islink(full_path)
+            is_dir = os.path.isdir(full_path) if not is_symlink else False
+        except (PermissionError, OSError):
+            continue
+
+        # 递归处理 .* 目录
+        if entry.startswith('.'):
+            if is_symlink:
+                # 软链接：添加到列表，不添加尾斜杠
+                result.append(display_path)
+            elif is_dir:
+                # 目录：先添加目录本身（带尾斜杠），然后递归扫描内容
+                result.append(f"{display_path}/")
+                result.extend(scan_dotfiles_directory(full_path, scan_path, progress))
+            else:
+                # 文件：添加到列表
+                result.append(display_path)
+        else:
+            # 非 .* 目录：跳过
+            continue
+
+        # 更新进度
+        if progress:
+            progress.add_scanned(entry)
+
+    return result
+
+#===============================================================================
+# 路径处理 (PATH HANDLING)
+#===============================================================================
+
+def build_full_path(base_path: str, config_path: str) -> str:
+    """构建完整路径"""
+    if not config_path:
+        return base_path
+    if config_path.startswith('/'):
+        return f"{base_path}{config_path}"
+    return f"{base_path}/{config_path}"
+
+
+def ensure_target_directory(target_path: str) -> bool:
+    """确保目标目录存在，不存在则创建"""
+    if os.path.exists(target_path):
+        return True
+    try:
+        os.makedirs(target_path, exist_ok=True)
+        return True
+    except (PermissionError, OSError) as e:
+        print(f"{ANSI.YELLOW}警告: 无法创建目标目录 {target_path}: {e}{ANSI.RESET}", file=sys.stderr)
+        return False
+
+#===============================================================================
+# 同步功能 (SYNCHRONIZATION FUNCTIONS)
+#===============================================================================
+
+def parse_config(config: str) -> tuple:
+    """解析配置字符串
+
+    返回: (source_path, destination_path, excludes)
+    """
+    parts = config.split('|')
+    src = parts[0] if len(parts) > 0 else ""
+    dst = parts[1] if len(parts) > 1 else ""
+    excludes = parts[2] if len(parts) > 2 else ""
+    return src, dst, excludes
+
+
+def sync_target(name: str, home: str, from_path: str, to_path: str,
+                dry_run: bool = False, quiet: bool = False,
+                rsync_opts: str = DEFAULT_RSYNC_OPTS) -> bool:
+    """同步单个目标
+
+    返回: 是否成功
+    """
+    # 获取配置
+    config = get_target_config(name, home)
+    if not config:
+        print(f"{ANSI.YELLOW}警告: 未知目标: {name}{ANSI.RESET}", file=sys.stderr)
+        return False
+
+    src_path, dst_path, excludes = parse_config(config)
+    includes = ""
+
+    # 检查 DOTFILES 特殊模式
+    if excludes == "DOTFILES":
+        includes = "DOTFILES"
+        excludes = ""
+
+    # 构建完整路径
+    full_src = build_full_path(from_path, src_path)
+    full_dst = build_full_path(to_path, dst_path)
+
+    # DOTFILES 模式确保源路径有尾斜杠
+    if includes == "DOTFILES" and not full_src.endswith('/'):
+        full_src += '/'
+
+    # 验证源路径
+    if not os.path.exists(full_src):
+        print(f"{ANSI.YELLOW}警告: 源路径不存在: {full_src}{ANSI.RESET}", file=sys.stderr)
+        return False
+
+    # 确保目标目录存在
+    if not ensure_target_directory(full_dst):
+        return False
+
+    if not quiet:
+        print(f"{ANSI.CYAN}→ 同步: {name}{ANSI.RESET}")
+        print(f"  源: {full_src}")
+        print(f"  目标: {full_dst}")
+
+    # 构建排除规则
+    filter_args = []
+    dotfiles_temp_path = None
+    progress = None  # 将在后面初始化
+
+    if includes == "DOTFILES":
+        # DOTFILES 特殊模式
+        progress = ProgressDisplay(quiet=quiet)
+
+        if not quiet:
+            print()
+            progress.start_scan()
+
+        # 扫描 dotfiles
+        dotfiles = scan_dotfiles_directory(full_src.rstrip('/'), from_path, progress)
+
+        if not quiet:
+            progress.finish_scan(len(dotfiles))
+
+        if not dotfiles:
+            print("  没有找到需要同步的文件")
+            return True
+
+        # 保存文件数量用于后续显示
+        estimated_files = len(dotfiles)
+
+        # 创建临时文件列表
+        import tempfile
+        with tempfile.NamedTemporaryFile(mode='w', delete=False, suffix='.txt') as f:
+            dotfiles_temp_path = f.name
+            for filepath in dotfiles:
+                f.write(f"{filepath}\n")
+
+        # 使用 --files-from
+        filter_args.append(f"--files-from={dotfiles_temp_path}")
+
+        # 排除规则
+        filter_args.extend([
+            "--exclude=.Trash/",
+            "--exclude=.cache/",
+            "--exclude=.venv/",
+            "--exclude=.DS_Store",
+            "--exclude=.localized",
+            "--exclude=.Mail/",
+            "--exclude=.mbsync/",
+            "--exclude=.SynologyDrive/",
+        ])
+
+    elif includes:
+        # 自定义包含规则
+        for inc in includes.split():
+            filter_args.append(f"--include={inc}")
+        filter_args.append("--exclude=*")
+
+    # 添加排除规则
+    if excludes:
+        for excl in excludes.split():
+            filter_args.append(f"--exclude={excl}")
+
+    # 扫描阶段（非 DOTFILES 模式）
+    # 对于 DOTFILES 模式，progress 已经在上面创建
+    if progress is None:
+        progress = ProgressDisplay(quiet=quiet)
+
+    # 对于 DOTFILES 模式，estimated_files 已经在前面设置
+    # 对于其他模式，初始化为 0
+    if includes != "DOTFILES":
+        estimated_files = 0
+
+    if includes != "DOTFILES" and os.path.isdir(full_src) and not quiet:
+        print()
+        progress.start_scan()
+        # 统计文件数量
+        exclude_list = excludes.split() if excludes else []
+        estimated_files = count_files_in_directory(full_src, progress, exclude_list)
+        progress.finish_scan(estimated_files)
+
+    # 构建 rsync 命令
+    cmd = ["rsync"]
+    if dry_run:
+        cmd.append("--dry-run")
+
+    # 添加基本选项
+    cmd.extend(rsync_opts.split())
+
+    # 添加过滤规则
+    cmd.extend(filter_args)
+
+    # 添加源和目标
+    cmd.extend([full_src, full_dst])
+
+    # 执行同步
+    # 如果 progress 还没有被创建（非 DOTFILES 模式），则创建它
+    if 'progress' not in locals() or progress is None:
+        progress = ProgressDisplay(quiet=quiet)
+    success = True
+
+    try:
+        if not quiet:
+            progress.start_sync()
+
+        # 启动进度更新线程
+        stop_progress = threading.Event()
+
+        def update_progress():
+            while not stop_progress.is_set():
+                progress.update_sync()
+                time.sleep(0.3)
+
+        progress_thread = threading.Thread(target=update_progress, daemon=True)
+        progress_thread.start()
+
+        # 执行 rsync
+        process = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True
+        )
+
+        # 解析输出以更新进度
+        # --itemize-changes 输出格式: "*deleting file" 或 ">f..t...... file"
+        sync_count = 0
+        failed_files = []  # 记录无法传输的文件
+
+        # 先解析 stdout（正常传输的文件）
+        for line in process.stdout:
+            line = line.strip()
+            # 跳过空行和统计信息
+            if not line or line.startswith('sent') or line.startswith('total'):
+                continue
+            # 解析 itemize-changes 格式
+            # 格式: YXcstpoguax path/to/file
+            # 或: *deleting path/to/file
+            if line.startswith('*deleting '):
+                filename = line[9:].strip()
+            elif line and line[0] in ('>', '<', 'c', '.', '*', 'h'):
+                # 找到第一个空格后的文件名
+                parts = line.split(None, 1)
+                if len(parts) > 1:
+                    filename = parts[1]
+                    # 处理软链接输出: "file -> target"
+                    if ' -> ' in filename:
+                        filename = filename.split(' -> ')[0]
+                    # 只统计实际传输的文件（不是仅检查的）
+                    # 以 >f+, >f., >f* 开头表示实际传输
+                    if line.startswith('>f') or line.startswith('<f') or line.startswith('c'):
+                        sync_count += 1
+                        progress.add_synced(filename)
+                    elif line.startswith('*deleting'):
+                        sync_count += 1
+                        progress.add_synced(filename)
+                else:
+                    continue
+
+        # 解析 stderr（错误信息）
+        for line in process.stderr:
+            line = line.strip()
+            if not line:
+                continue
+            # rsync 错误信息格式示例:
+            # "rsync: [sender] send_files failed to open "/path/to/file": Permission denied (13)"
+            # "rsync: [receiver] link_stat "/path/to/file" failed: No such file or directory (2)"
+            # "file has vanished: /path/to/file"
+
+            # 提取引号内的路径（rsync 主要格式）
+            import re
+            quoted_paths = re.findall(r'"([^"]+)"', line)
+            for path in quoted_paths:
+                # 跳过非文件路径的引用（如 error code 等）
+                if path and not path.isdigit() and '/' in path:
+                    failed_files.append(path)
+
+            # 如果没有引号格式，尝试其他格式
+            if not quoted_paths:
+                # 格式: "file has vanished: /path/to/file"
+                if 'vanished' in line or 'denied' in line:
+                    if ':' in line:
+                        filepath = line.split(':', 1)[1].strip()
+                        if filepath and filepath not in failed_files:
+                            failed_files.append(filepath)
+
+        process.wait()
+        stop_progress.set()
+        progress_thread.join(timeout=1)
+
+        if not quiet:
+            progress.finish_sync(estimated_files, sync_count)
+
+        # 处理退出码和失败的文件
+        exit_code = process.returncode
+        if exit_code == 23:
+            print(f"{ANSI.YELLOW}警告: 部分文件无法传输 (code 23){ANSI.RESET}", file=sys.stderr)
+            if failed_files:
+                print(f"{ANSI.DIM}  无法传输的文件 ({len(failed_files)} 个):{ANSI.RESET}", file=sys.stderr)
+                for f in failed_files[:10]:  # 最多显示 10 个
+                    print(f"{ANSI.DIM}    - {f}{ANSI.RESET}", file=sys.stderr)
+                if len(failed_files) > 10:
+                    print(f"{ANSI.DIM}  ... 还有 {len(failed_files) - 10} 个文件{ANSI.RESET}", file=sys.stderr)
+        elif exit_code not in (0, 23, 24):
+            print(f"{ANSI.YELLOW}警告: rsync 退出码 {exit_code}{ANSI.RESET}", file=sys.stderr)
+            success = False
+
+    except Exception as e:
+        print(f"{ANSI.YELLOW}错误: {e}{ANSI.RESET}", file=sys.stderr)
+        success = False
+    finally:
+        # 清理临时文件
+        if dotfiles_temp_path and os.path.exists(dotfiles_temp_path):
+            try:
+                os.unlink(dotfiles_temp_path)
+            except OSError:
+                pass
+
+    return success
+
+
+def run_composite_target(name: str, home: str, from_path: str, to_path: str,
+                         dry_run: bool = False, quiet: bool = False,
+                         rsync_opts: str = DEFAULT_RSYNC_OPTS) -> bool:
+    """运行组合目标"""
+    targets_str = get_composite_target(name)
+    if not targets_str:
+        print(f"{ANSI.YELLOW}警告: 未知组合目标: {name}{ANSI.RESET}", file=sys.stderr)
+        return False
+
+    targets = targets_str.split()
+
+    if not quiet:
+        print(f"{ANSI.CYAN}→ 运行组合目标: {name}{ANSI.RESET}")
+        print()
+
+    all_success = True
+    for sub_target in targets:
+        # 检查是否是单个目标
+        if get_target_config(sub_target, home):
+            if not sync_target(sub_target, home, from_path, to_path, dry_run, quiet, rsync_opts):
+                all_success = False
+        # 检查是否是嵌套的组合目标
+        elif get_composite_target(sub_target):
+            if not run_composite_target(sub_target, home, from_path, to_path, dry_run, quiet, rsync_opts):
+                all_success = False
+        else:
+            print(f"{ANSI.YELLOW}警告: 未知子目标: {sub_target}{ANSI.RESET}", file=sys.stderr)
+            all_success = False
+        print()
+
+    return all_success
+
+#===============================================================================
+# 依赖检查 (DEPENDENCY CHECK)
+#===============================================================================
+
+def check_dependencies() -> bool:
+    """检查必需的依赖"""
+    try:
+        subprocess.run(["rsync", "--version"],
+                      stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL,
+                      check=True)
+        return True
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        print(f"{ANSI.YELLOW}错误: rsync 未安装。请先安装 rsync。{ANSI.RESET}", file=sys.stderr)
+        return False
+
+#===============================================================================
+# 主程序 (MAIN EXECUTION)
+#===============================================================================
+
+def main() -> int:
+    """主函数"""
+    parser = argparse.ArgumentParser(
+        description="syncmac - 个人文件同步工具",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+示例:
+  %(prog)s                    # 同步默认目标 (dot)
+  %(prog)s -t doc            # 同步 Documents 目录
+  %(prog)s -n -t work        # 预演模式测试同步
+  %(prog)s -t kernel         # 同步核心数据（组合目标）
+  %(prog)s -l                # 列出所有可用目标
+
+使用别名 (推荐):
+  sb -t kernel               # 本地 → 备份
+  sbr -t teaching            # 备份 → 本地
+        """
+    )
+
+    parser.add_argument("-n", "--dry-run", action="store_true",
+                       help="预演模式，不实际执行")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                       help="安静模式，减少输出")
+    parser.add_argument("-v", "--verbose", action="store_true",
+                       help="详细模式，显示调试信息")
+    parser.add_argument("-t", "--tgt", dest="target", default="dot",
+                       help="指定同步目标 (默认: dot)")
+    parser.add_argument("-from", dest="from_path", default="",
+                       help="源路径")
+    parser.add_argument("-to", dest="to_path", default="",
+                       help="目标路径")
+    parser.add_argument("-l", "--list", action="store_true",
+                       help="列出所有可用的同步目标")
+    parser.add_argument("--version", action="version", version=f"%(prog)s v{VERSION}")
+
+    args = parser.parse_args()
+
+    # 检查依赖
+    if not check_dependencies():
+        return 1
+
+    # 设置默认路径
+    home = DEFAULT_HOME
+    udir = DEFAULT_UDIR
+    udisk = DEFAULT_UDISK
+
+    # 处理 --list 选项
+    if args.list:
+        list_targets(home, udir, udisk)
+        return 0
+
+    # 根据程序名确定运行模式
+    runname = Path(sys.argv[0]).name
+
+    from_path = args.from_path or udir
+    to_path = args.to_path or udisk
+
+    if runname in ("syncmac-backup", "sb", "sbs"):
+        from_path = udir
+        to_path = udisk
+    elif runname in ("syncmac-restore", "sr", "srs", "sbr"):
+        from_path = udisk
+        to_path = udir
+
+    # 验证目标
+    if not is_valid_target(args.target):
+        print(f"{ANSI.YELLOW}错误: 未知目标: '{args.target}'{ANSI.RESET}", file=sys.stderr)
+        print(f"使用 -h 查看可用目标。", file=sys.stderr)
+        return 1
+
+    # 显示配置信息
+    if not args.quiet:
+        print(f"syncmac v{VERSION}")
+        print(f"  目标: {args.target}")
+        print(f"  源: {from_path}")
+        print(f"  目标: {to_path}")
+        if args.dry_run:
+            print(f"  {ANSI.YELLOW}预演模式 - 不会实际修改文件{ANSI.RESET}")
+        print()
+
+    # 执行同步
+    if get_target_config(args.target, home):
+        success = sync_target(
+            args.target, home, from_path, to_path,
+            args.dry_run, args.quiet
+        )
+    else:
+        success = run_composite_target(
+            args.target, home, from_path, to_path,
+            args.dry_run, args.quiet
+        )
+
+    # 完成提示
+    if success and not args.quiet:
+        print(f"{ANSI.GREEN}✓ 完成: {args.target}{ANSI.RESET}")
+
+    return 0 if success else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
