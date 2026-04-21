@@ -242,22 +242,23 @@ class ProgressDisplay:
                 lines.append(message)
 
             # 打印内容
+            # 首先确保当前行是干净的（清除任何残留内容）
+            print("\r\033[K", end="", flush=True)
+
             # 如果是同一阶段的更新，使用安全的清除方式
             if not phase_changed and self._lines_printed > 0:
                 # 只清除我们之前打印的行数（最多 7 行）
                 for _ in range(min(self._lines_printed, 7)):
                     print(f"\033[2K\033[1A", end="", flush=True)
-            else:
-                # 阶段切换或首次打印，确保当前行是干净的
-                print("\033[2K", end="", flush=True)
 
-            # 打印所有行
+            # 打印所有行，每个都独立刷新
             for line in lines:
-                print(line)
+                print(line, flush=True)
 
             # 更新行计数（只在我们控制的范围内）
             self._lines_printed = min(len(lines), 7)
 
+            # 确保所有输出都被刷新
             sys.stdout.flush()
 
     def update_sync_spinner_only(self) -> None:
@@ -299,7 +300,7 @@ class ProgressDisplay:
             elapsed = time.time() - (self.start_time or 0)
             # 打印新行（不清除之前的输出）
             print()  # 换行
-            print(f"{ANSI.GREEN}✓ 扫描完成{ANSI.RESET} ({total_files} 个文件, {elapsed:.1f}s)")
+            print(f"{ANSI.GREEN}✓ 扫描完成{ANSI.RESET} ({total_files} 个文件, {elapsed:.1f}s)", flush=True)
 
     def finish_sync(self, total_files: int, transferred: int = 0) -> None:
         """完成同步"""
@@ -699,13 +700,13 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         if not quiet:
             progress.start_sync()
 
-        # 启动进度更新线程（只更新 spinner 动画）
+        # 启动进度更新线程
         stop_progress = threading.Event()
 
         def update_progress():
             while not stop_progress.is_set():
-                progress.update_sync_spinner_only()
-                time.sleep(0.15)  # 150ms 间隔，流畅的 spinner 动画
+                progress._update_display("sync", spinner_only=True)
+                time.sleep(0.15)
 
         progress_thread = threading.Thread(target=update_progress, daemon=True)
         progress_thread.start()
@@ -737,6 +738,7 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
             if not line or line.startswith('sent') or line.startswith('total'):
                 continue
 
+            # 调试：打印所有未被处理的行（临时）
             # 检查是否是 --progress 输出（包含百分比）
             # 格式: "         32,768   3%    0.00kB/s    0:00:00"
             if '%' in line and ('MB/s' in line or 'KB/s' in line or 'GB/s' in line or 'B/s' in line or 'kB/s' in line):
@@ -766,6 +768,7 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
             # 解析 itemize-changes 格式
             # 格式: YXcstpoguax path/to/file
             # 或: *deleting path/to/file
+            # 关键：立即计数传输的文件，不等待 --progress
             if line.startswith('*deleting '):
                 filename = line[9:].strip()
                 sync_count += 1
@@ -780,12 +783,12 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
                     # 处理软链接输出: "file -> target"
                     if ' -> ' in filename:
                         filename = filename.split(' -> ')[0]
-                    # 记录文件名（用于后续的 --progress 输出）
+                    # 记录文件名（用于 --progress 输出）
                     last_file_seen = filename
-                    # 只统计实际传输的文件（不是仅检查的）
-                    # 以 >f+, >f., >f* 开头表示实际传输
+                    # 立即计数传输的文件，不等待 --progress
                     if line.startswith('>f') or line.startswith('<f') or line.startswith('c'):
-                        pass  # 不立即添加，等待传输完成
+                        sync_count += 1
+                        progress.add_synced(filename)
                     elif line.startswith('*deleting'):
                         sync_count += 1
                         progress.add_synced(filename)
