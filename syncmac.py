@@ -167,13 +167,14 @@ class ProgressDisplay:
         recent_sync = "\n".join(self._shorten_path(p) for p in self.recent_synced[-5:])
         return f"{self.scan_count}:{self.sync_count}:{recent_scan}:{recent_sync}"
 
-    def _update_display(self, phase: str, message: str = "", force: bool = False) -> None:
+    def _update_display(self, phase: str, message: str = "", force: bool = False, spinner_only: bool = False) -> None:
         """更新显示内容（多行格式，但使用安全的清除方式）
 
         Args:
             phase: 当前阶段 ("scan" 或 "sync")
             message: 额外消息
             force: 是否强制更新（忽略时间限制）
+            spinner_only: 是否只更新 spinner（不重新计算哈希）
         """
         if self.quiet:
             return
@@ -181,19 +182,26 @@ class ProgressDisplay:
         # 使用锁保护整个显示更新过程，避免多线程竞争
         with self.lock:
             # 最小更新间隔：200ms（避免过于频繁的更新）
+            # spinner_only 模式可以使用更短的间隔
             current_time = time.time()
-            min_interval = 0.2
+            if spinner_only:
+                min_interval = 0.1  # spinner 只需要 100ms 间隔
+            else:
+                min_interval = 0.2
+
             if not force and current_time - self._last_update_time < min_interval:
                 return
 
-            current_hash = self._get_display_hash()
-            if current_hash == self._last_display_hash and phase == self._last_phase:
-                return  # 内容未变化，不更新
+            # spinner_only 模式跳过哈希检查
+            if not spinner_only:
+                current_hash = self._get_display_hash()
+                if current_hash == self._last_display_hash and phase == self._last_phase:
+                    return  # 内容未变化，不更新
+                self._last_display_hash = current_hash
 
             # 记录是否阶段改变了（在更新 _last_phase 之前检查）
             phase_changed = (phase != self._last_phase and self._last_phase != "")
 
-            self._last_display_hash = current_hash
             self._last_phase = phase
             self._last_update_time = current_time
 
@@ -239,6 +247,9 @@ class ProgressDisplay:
                 # 只清除我们之前打印的行数（最多 7 行）
                 for _ in range(min(self._lines_printed, 7)):
                     print(f"\033[2K\033[1A", end="", flush=True)
+            else:
+                # 阶段切换或首次打印，确保当前行是干净的
+                print("\033[2K", end="", flush=True)
 
             # 打印所有行
             for line in lines:
@@ -248,6 +259,10 @@ class ProgressDisplay:
             self._lines_printed = min(len(lines), 7)
 
             sys.stdout.flush()
+
+    def update_sync_spinner_only(self) -> None:
+        """只更新 spinner 动画（用于后台线程）"""
+        self._update_display("sync", spinner_only=True)
 
     def start_scan(self) -> None:
         """开始扫描阶段"""
@@ -267,7 +282,7 @@ class ProgressDisplay:
         self.start_time = time.time()
         self.sync_count = 0
         self.recent_synced = []
-        # 重置 _lines_printed，不清除之前的输出（如"✓ 扫描完成"）
+        # 确保之前的内容已结束（在 finish_scan 后）
         # 在之前的输出下面开始新的显示
         self._lines_printed = 0
         self._last_phase = ""
@@ -684,13 +699,13 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         if not quiet:
             progress.start_sync()
 
-        # 启动进度更新线程
+        # 启动进度更新线程（只更新 spinner 动画）
         stop_progress = threading.Event()
 
         def update_progress():
             while not stop_progress.is_set():
-                progress.update_sync()
-                time.sleep(0.3)
+                progress.update_sync_spinner_only()
+                time.sleep(0.15)  # 150ms 间隔，流畅的 spinner 动画
 
         progress_thread = threading.Thread(target=update_progress, daemon=True)
         progress_thread.start()
