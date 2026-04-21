@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-syncmac - 个人文件同步工具 v2.2.3
+syncmac - 个人文件同步工具 v2.2.4
 ========================================
 
 基于 rsync 的高效文件同步工具，专为 macOS 设计。
@@ -23,6 +23,9 @@ syncmac - 个人文件同步工具 v2.2.3
 @license      Internal use only
 
 版本历史:
+  v2.2.4 (2026-04-21)
+    - 修复：添加完整的锁保护显示更新，避免多线程竞争
+    - 改进：解决进度行末尾出现多余内容的问题
   v2.2.3 (2026-04-21)
     - 修复：减少进度显示更新频率（200ms 最小间隔）
     - 改进：解决窗口切换时显示多行重复内容的问题
@@ -55,7 +58,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -175,7 +178,7 @@ class ProgressDisplay:
         if self.quiet:
             return
 
-        # 使用锁保护显示更新，避免多线程竞争
+        # 使用锁保护整个显示更新过程，避免多线程竞争
         with self.lock:
             # 最小更新间隔：200ms（避免过于频繁的更新）
             current_time = time.time()
@@ -200,51 +203,51 @@ class ProgressDisplay:
             # 构建要显示的行
             lines = []
 
-        if phase == "scan":
-            lines.append(f"{ANSI.CYAN}{spinner} 正在扫描目录...{ANSI.RESET} ({self.scan_count} 个文件)")
-            if self.recent_scanned:
-                lines.append(f"{ANSI.DIM}  最近扫描:{ANSI.RESET}")
-                for f in self.recent_scanned[-5:]:
-                    lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+            if phase == "scan":
+                lines.append(f"{ANSI.CYAN}{spinner} 正在扫描目录...{ANSI.RESET} ({self.scan_count} 个文件)")
+                if self.recent_scanned:
+                    lines.append(f"{ANSI.DIM}  最近扫描:{ANSI.RESET}")
+                    for f in self.recent_scanned[-5:]:
+                        lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
 
-        elif phase == "sync":
-            elapsed = time.time() - self.start_time if self.start_time else 0
-            speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
+            elif phase == "sync":
+                elapsed = time.time() - self.start_time if self.start_time else 0
+                speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
 
-            # 主状态行
-            if self.current_transferring:
-                current_file_display = self._shorten_path(self.current_transferring, max_length=40)
-                if self.transfer_progress:
-                    lines.append(f"{ANSI.GREEN}{spinner} 正在传输...{ANSI.RESET} ({self.transfer_progress}) {ANSI.DIM}{current_file_display}{ANSI.RESET}")
+                # 主状态行
+                if self.current_transferring:
+                    current_file_display = self._shorten_path(self.current_transferring, max_length=40)
+                    if self.transfer_progress:
+                        lines.append(f"{ANSI.GREEN}{spinner} 正在传输...{ANSI.RESET} ({self.transfer_progress}) {ANSI.DIM}{current_file_display}{ANSI.RESET}")
+                    else:
+                        lines.append(f"{ANSI.GREEN}{spinner} 正在传输大文件...{ANSI.RESET} {ANSI.DIM}{current_file_display}{ANSI.RESET}")
                 else:
-                    lines.append(f"{ANSI.GREEN}{spinner} 正在传输大文件...{ANSI.RESET} {ANSI.DIM}{current_file_display}{ANSI.RESET}")
-            else:
-                lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
+                    lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
 
-            if self.recent_synced:
-                lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
-                for f in self.recent_synced[-5:]:
-                    lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+                if self.recent_synced:
+                    lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
+                    for f in self.recent_synced[-5:]:
+                        lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
 
-        # 添加额外消息
-        if message:
-            lines.append(message)
+            # 添加额外消息
+            if message:
+                lines.append(message)
 
-        # 打印内容
-        # 如果是同一阶段的更新，使用安全的清除方式
-        if not phase_changed and self._lines_printed > 0:
-            # 只清除我们之前打印的行数（最多 7 行）
-            for _ in range(min(self._lines_printed, 7)):
-                print(f"\033[2K\033[1A", end="", flush=True)
+            # 打印内容
+            # 如果是同一阶段的更新，使用安全的清除方式
+            if not phase_changed and self._lines_printed > 0:
+                # 只清除我们之前打印的行数（最多 7 行）
+                for _ in range(min(self._lines_printed, 7)):
+                    print(f"\033[2K\033[1A", end="", flush=True)
 
-        # 打印所有行
-        for line in lines:
-            print(line)
+            # 打印所有行
+            for line in lines:
+                print(line)
 
-        # 更新行计数（只在我们控制的范围内）
-        self._lines_printed = min(len(lines), 7)
+            # 更新行计数（只在我们控制的范围内）
+            self._lines_printed = min(len(lines), 7)
 
-        sys.stdout.flush()
+            sys.stdout.flush()
 
     def start_scan(self) -> None:
         """开始扫描阶段"""
