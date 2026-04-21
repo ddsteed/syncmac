@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-syncmac - 个人文件同步工具 v2.2.1
+syncmac - 个人文件同步工具 v2.2.3
 ========================================
 
 基于 rsync 的高效文件同步工具，专为 macOS 设计。
@@ -23,6 +23,13 @@ syncmac - 个人文件同步工具 v2.2.1
 @license      Internal use only
 
 版本历史:
+  v2.2.3 (2026-04-21)
+    - 修复：减少进度显示更新频率（200ms 最小间隔）
+    - 改进：解决窗口切换时显示多行重复内容的问题
+  v2.2.2 (2026-04-21)
+    - 修复：lib 目标排除 CloudStorage 目录，避免云存储超时
+    - 新增：全局排除 Caches 目录（所有任务）
+    - 新增：全局排除 __pycache__ 目录（所有任务）
   v2.2.1 (2026-04-21)
     - 新增：大文件传输时显示实时进度（百分比和速度）
     - 改进：添加 --progress 选项获取实时传输信息
@@ -48,7 +55,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.2.1"
+VERSION = "2.2.3"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -101,6 +108,7 @@ class ProgressDisplay:
         self._last_display_hash = ""
         self._lines_printed = 0
         self._last_phase = ""
+        self._last_update_time = 0.0  # 最后更新显示的时间
         self.current_transferring: Optional[str] = None  # 当前正在传输的大文件
         self.transfer_progress: str = ""  # 传输进度信息
 
@@ -156,26 +164,41 @@ class ProgressDisplay:
         recent_sync = "\n".join(self._shorten_path(p) for p in self.recent_synced[-5:])
         return f"{self.scan_count}:{self.sync_count}:{recent_scan}:{recent_sync}"
 
-    def _update_display(self, phase: str, message: str = "") -> None:
-        """更新显示内容（多行格式，但使用安全的清除方式）"""
+    def _update_display(self, phase: str, message: str = "", force: bool = False) -> None:
+        """更新显示内容（多行格式，但使用安全的清除方式）
+
+        Args:
+            phase: 当前阶段 ("scan" 或 "sync")
+            message: 额外消息
+            force: 是否强制更新（忽略时间限制）
+        """
         if self.quiet:
             return
 
-        current_hash = self._get_display_hash()
-        if current_hash == self._last_display_hash and phase == self._last_phase:
-            return  # 内容未变化，不更新
+        # 使用锁保护显示更新，避免多线程竞争
+        with self.lock:
+            # 最小更新间隔：200ms（避免过于频繁的更新）
+            current_time = time.time()
+            min_interval = 0.2
+            if not force and current_time - self._last_update_time < min_interval:
+                return
 
-        # 记录是否阶段改变了（在更新 _last_phase 之前检查）
-        phase_changed = (phase != self._last_phase and self._last_phase != "")
+            current_hash = self._get_display_hash()
+            if current_hash == self._last_display_hash and phase == self._last_phase:
+                return  # 内容未变化，不更新
 
-        self._last_display_hash = current_hash
-        self._last_phase = phase
+            # 记录是否阶段改变了（在更新 _last_phase 之前检查）
+            phase_changed = (phase != self._last_phase and self._last_phase != "")
 
-        spinner = self.SPINNER_FRAMES[self.spinner_idx % len(self.SPINNER_FRAMES)]
-        self.spinner_idx += 1
+            self._last_display_hash = current_hash
+            self._last_phase = phase
+            self._last_update_time = current_time
 
-        # 构建要显示的行
-        lines = []
+            spinner = self.SPINNER_FRAMES[self.spinner_idx % len(self.SPINNER_FRAMES)]
+            self.spinner_idx += 1
+
+            # 构建要显示的行
+            lines = []
 
         if phase == "scan":
             lines.append(f"{ANSI.CYAN}{spinner} 正在扫描目录...{ANSI.RESET} ({self.scan_count} 个文件)")
@@ -188,7 +211,7 @@ class ProgressDisplay:
             elapsed = time.time() - self.start_time if self.start_time else 0
             speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
 
-            # 如果有正在传输的大文件，显示它
+            # 主状态行
             if self.current_transferring:
                 current_file_display = self._shorten_path(self.current_transferring, max_length=40)
                 if self.transfer_progress:
@@ -303,7 +326,7 @@ def get_target_config(target: str, home: str) -> str:
         "dot": f"{home}/|{home}|DOTFILES",
         "doc": f"{home}/Documents|{home}",
         "init": f"{home}/Init|{home}",
-        "lib": f"{home}/Library|{home}|Mobile Documents",
+        "lib": f"{home}/Library|{home}|Mobile Documents CloudStorage",
         "pic": f"{home}/Pictures|{home}",
         "res": f"{home}/Research|{home}",
         "work": f"{home}/Work|{home}",
@@ -351,7 +374,7 @@ def list_targets(home: str, udir: str, udisk: str) -> None:
         ("dot", f"{udir}/{home}/.*", f"{udisk}/{home}"),
         ("doc", f"{udir}/{home}/Documents", f"{udisk}/{home}"),
         ("init", f"{udir}/{home}/Init", f"{udisk}/{home}"),
-        ("lib", f"{udir}/{home}/Library", f"{udisk}/{home} (排除 Mobile Documents)"),
+        ("lib", f"{udir}/{home}/Library", f"{udisk}/{home} (排除 Mobile Documents, CloudStorage)"),
         ("pic", f"{udir}/{home}/Pictures", f"{udisk}/{home}"),
         ("res", f"{udir}/{home}/Research", f"{udisk}/{home}"),
         ("work", f"{udir}/{home}/Work", f"{udisk}/{home}"),
@@ -607,6 +630,11 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         for excl in excludes.split():
             filter_args.append(f"--exclude={excl}")
 
+    # 全局排除：所有任务都排除 Caches 目录
+    filter_args.append("--exclude=Caches")
+    # 全局排除：所有任务都排除 __pycache__ 目录
+    filter_args.append("--exclude=__pycache__")
+
     # 扫描阶段（非 DOTFILES 模式）
     # 对于 DOTFILES 模式，progress 已经在上面创建
     if progress is None:
@@ -622,6 +650,10 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         progress.start_scan()
         # 统计文件数量
         exclude_list = excludes.split() if excludes else []
+        # 全局排除：Caches 目录
+        exclude_list.append("Caches")
+        # 全局排除：__pycache__ 目录
+        exclude_list.append("__pycache__")
         estimated_files = count_files_in_directory(full_src, progress, exclude_list)
         progress.finish_scan(estimated_files)
 
@@ -701,8 +733,7 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
                         # 使用之前记录的文件名
                         if last_file_seen:
                             progress.set_transferring(last_file_seen, progress_info)
-                            # 立即更新显示（实时进度）
-                            progress._update_display("sync")
+                            # 注意：不立即更新显示，由时间限制控制（200ms 间隔）
                             # 检查是否完成
                             if '100%' in percent:
                                 # 文件传输完成
@@ -721,6 +752,8 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
                 filename = line[9:].strip()
                 sync_count += 1
                 progress.add_synced(filename)
+                # 删除操作完成，强制更新显示
+                progress._update_display("sync", force=True)
             elif line and line[0] in ('>', '<', 'c', '.', '*', 'h'):
                 # 找到第一个空格后的文件名
                 parts = line.split(None, 1)
