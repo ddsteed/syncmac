@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-syncmac - 个人文件同步工具 v2.2.0
+syncmac - 个人文件同步工具 v2.2.1
 ========================================
 
 基于 rsync 的高效文件同步工具，专为 macOS 设计。
@@ -12,6 +12,7 @@ syncmac - 个人文件同步工具 v2.2.0
   - 组合目标（kernel, all）
   - Dry-run 模式（安全预演）
   - 失败文件显示（rsync code 23）
+  - 大文件传输进度（实际同步时显示百分比和速度）
 
 依赖:
   - Python 3.8+
@@ -22,16 +23,15 @@ syncmac - 个人文件同步工具 v2.2.0
 @license      Internal use only
 
 版本历史:
+  v2.2.1 (2026-04-21)
+    - 新增：大文件传输时显示实时进度（百分比和速度）
+    - 改进：添加 --progress 选项获取实时传输信息
+    - 实现：解析 rsync progress 输出，显示当前传输文件
   v2.2.0 (2026-04-21)
     - 修复: 进度显示问题
     - 修复：显示最近同步的 5 个文件名
     - 修复：一旦开始同步，不再清除前面的输出信息
     - 改进：使用安全的阶段切换逻辑，确保多行显示正确更新
-    - 修复: DOTFILES 模式目录同步问题
-    - 修复: DOTFILES 模式显示问题
-    - 新增: 目标列表显示功能
-    - 修复: 文件计数和显示问题
-    - 实现：Python 实现完整版
 """
 
 import argparse
@@ -48,7 +48,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -60,7 +60,8 @@ DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
 # -z: 压缩传输
 # --delete: 删除目标中多余的文件
 # --itemize-changes: 输出每个文件的变更详情
-DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes"
+# --progress: 显示传输进度（用于大文件传输时的实时显示）
+DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes --progress"
 
 #===============================================================================
 # ANSI 转义码 (ANSI ESCAPE CODES)
@@ -99,6 +100,9 @@ class ProgressDisplay:
         self.start_time: Optional[float] = None
         self._last_display_hash = ""
         self._lines_printed = 0
+        self._last_phase = ""
+        self.current_transferring: Optional[str] = None  # 当前正在传输的大文件
+        self.transfer_progress: str = ""  # 传输进度信息
 
     def add_scanned(self, filepath: str) -> None:
         """添加扫描的文件"""
@@ -115,6 +119,15 @@ class ProgressDisplay:
             if len(self.recent_synced) > 5:
                 self.recent_synced.pop(0)
             self.sync_count += 1
+            # 清除当前传输文件标记
+            self.current_transferring = None
+            self.transfer_progress = ""
+
+    def set_transferring(self, filepath: str, progress_info: str = "") -> None:
+        """设置当前正在传输的文件"""
+        with self.lock:
+            self.current_transferring = filepath
+            self.transfer_progress = progress_info
 
     def _shorten_path(self, path: str, max_length: int = 60) -> str:
         """缩短路径显示"""
@@ -174,7 +187,17 @@ class ProgressDisplay:
         elif phase == "sync":
             elapsed = time.time() - self.start_time if self.start_time else 0
             speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
-            lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
+
+            # 如果有正在传输的大文件，显示它
+            if self.current_transferring:
+                current_file_display = self._shorten_path(self.current_transferring, max_length=40)
+                if self.transfer_progress:
+                    lines.append(f"{ANSI.GREEN}{spinner} 正在传输...{ANSI.RESET} ({self.transfer_progress}) {ANSI.DIM}{current_file_display}{ANSI.RESET}")
+                else:
+                    lines.append(f"{ANSI.GREEN}{spinner} 正在传输大文件...{ANSI.RESET} {ANSI.DIM}{current_file_display}{ANSI.RESET}")
+            else:
+                lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
+
             if self.recent_synced:
                 lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
                 for f in self.recent_synced[-5:]:
@@ -647,20 +670,57 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
 
         # 解析输出以更新进度
         # --itemize-changes 输出格式: "*deleting file" 或 ">f..t...... file"
+        # --progress 输出格式: "1.23M  50%  1.23MB/s 0:00:05 filename"
         sync_count = 0
         failed_files = []  # 记录无法传输的文件
+        current_file = None  # 当前正在传输的文件
+        total_size = 0  # 总字节数
+        transferred_size = 0  # 已传输字节数
+        last_update_time = time.time()
 
         # 先解析 stdout（正常传输的文件）
-        for line in process.stdout:
-            line = line.strip()
+        last_file_seen = None  # 记录最后看到的文件名
+        for raw_line in process.stdout:
+            line = raw_line.strip()
+
             # 跳过空行和统计信息
             if not line or line.startswith('sent') or line.startswith('total'):
                 continue
+
+            # 检查是否是 --progress 输出（包含百分比）
+            # 格式: "         32,768   3%    0.00kB/s    0:00:00"
+            if '%' in line and ('MB/s' in line or 'KB/s' in line or 'GB/s' in line or 'B/s' in line or 'kB/s' in line):
+                # 解析进度信息
+                parts = line.split()
+                if len(parts) >= 3:
+                    try:
+                        # 提取百分比和速度信息
+                        percent = parts[1]  # "3%" 或 "100%"
+                        speed = parts[2]  # "0.00kB/s" 或 "968.75MB/s"
+                        progress_info = f"{percent} {speed}"
+                        # 使用之前记录的文件名
+                        if last_file_seen:
+                            progress.set_transferring(last_file_seen, progress_info)
+                            # 立即更新显示（实时进度）
+                            progress._update_display("sync")
+                            # 检查是否完成
+                            if '100%' in percent:
+                                # 文件传输完成
+                                sync_count += 1
+                                progress.add_synced(last_file_seen)
+                                progress.current_transferring = None
+                                progress.transfer_progress = ""
+                    except (ValueError, IndexError):
+                        pass
+                continue  # 处理完 progress 行，继续
+
             # 解析 itemize-changes 格式
             # 格式: YXcstpoguax path/to/file
             # 或: *deleting path/to/file
             if line.startswith('*deleting '):
                 filename = line[9:].strip()
+                sync_count += 1
+                progress.add_synced(filename)
             elif line and line[0] in ('>', '<', 'c', '.', '*', 'h'):
                 # 找到第一个空格后的文件名
                 parts = line.split(None, 1)
@@ -669,16 +729,15 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
                     # 处理软链接输出: "file -> target"
                     if ' -> ' in filename:
                         filename = filename.split(' -> ')[0]
+                    # 记录文件名（用于后续的 --progress 输出）
+                    last_file_seen = filename
                     # 只统计实际传输的文件（不是仅检查的）
                     # 以 >f+, >f., >f* 开头表示实际传输
                     if line.startswith('>f') or line.startswith('<f') or line.startswith('c'):
-                        sync_count += 1
-                        progress.add_synced(filename)
+                        pass  # 不立即添加，等待传输完成
                     elif line.startswith('*deleting'):
                         sync_count += 1
                         progress.add_synced(filename)
-                else:
-                    continue
 
         # 解析 stderr（错误信息）
         for line in process.stderr:
