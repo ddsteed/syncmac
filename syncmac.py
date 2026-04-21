@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-syncmac - 个人文件同步工具 v2.2.4
+syncmac - 个人文件同步工具 v2.3.1
 ========================================
 
 基于 rsync 的高效文件同步工具，专为 macOS 设计。
@@ -23,6 +23,23 @@ syncmac - 个人文件同步工具 v2.2.4
 @license      Internal use only
 
 版本历史:
+  v2.3.1 (2026-04-21)
+    - 修复：扫描阶段使用 \r 单行动态更新，永远只显示一行
+    - 改进：移除扫描阶段的"最近扫描"显示，避免多行混乱
+  v2.3.0 (2026-04-21)
+    - 修复：确保 print() 正常换行，清除逻辑使用 \033[1A\033[2K
+    - 新增：创建 test_display.py 用于测试终端 ANSI 转义码支持
+  v2.2.9 (2026-04-21)
+    - 修复：ANSI 转义码顺序错误，改为 \033[1A\033[2K（先上移再清除）
+  v2.2.8 (2026-04-21)
+    - 修复：移除 progress.start_scan() 前的 print()，避免光标位置错乱
+    - 根本原因：空行导致 _lines_printed 与实际行数不匹配
+  v2.2.7 (2026-04-21)
+    - 修复：清除所有之前打印的行，避免显示残留导致的多行输出
+  v2.2.6 (2026-04-21)
+    - 修复：扫描期间定期更新显示，避免长时间显示 "0 个文件"
+  v2.2.5 (2026-04-21)
+    - 修复：优化行清除逻辑，避免显示残留导致的额外字符
   v2.2.4 (2026-04-21)
     - 修复：添加完整的锁保护显示更新，避免多线程竞争
     - 改进：解决进度行末尾出现多余内容的问题
@@ -58,7 +75,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.2.4"
+VERSION = "2.3.1"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -212,11 +229,8 @@ class ProgressDisplay:
             lines = []
 
             if phase == "scan":
+                # 扫描阶段：只显示主进度行，不显示"最近扫描"（避免多行混乱）
                 lines.append(f"{ANSI.CYAN}{spinner} 正在扫描目录...{ANSI.RESET} ({self.scan_count} 个文件)")
-                if self.recent_scanned:
-                    lines.append(f"{ANSI.DIM}  最近扫描:{ANSI.RESET}")
-                    for f in self.recent_scanned[-5:]:
-                        lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
 
             elif phase == "sync":
                 elapsed = time.time() - self.start_time if self.start_time else 0
@@ -242,21 +256,21 @@ class ProgressDisplay:
                 lines.append(message)
 
             # 打印内容
-            # 首先确保当前行是干净的（清除任何残留内容）
-            print("\r\033[K", end="", flush=True)
-
-            # 如果是同一阶段的更新，使用安全的清除方式
-            if not phase_changed and self._lines_printed > 0:
-                # 只清除我们之前打印的行数（最多 7 行）
-                for _ in range(min(self._lines_printed, 7)):
-                    print(f"\033[2K\033[1A", end="", flush=True)
-
-            # 打印所有行，每个都独立刷新
-            for line in lines:
-                print(line, flush=True)
-
-            # 更新行计数（只在我们控制的范围内）
-            self._lines_printed = min(len(lines), 7)
+            # 扫描阶段：单行动态更新（在同一位置覆盖）
+            # 同步阶段：使用原来的多行逻辑
+            if phase == "scan":
+                # 单行模式：使用 \r 覆盖
+                if lines:
+                    print(f"\r\033[K{lines[0]}", end="", flush=True)
+                self._lines_printed = 1
+            else:
+                # 多行模式：先清除旧行，再打印新行
+                if not phase_changed and self._lines_printed > 0:
+                    for _ in range(self._lines_printed):
+                        print("\033[1A\033[2K", end="", flush=True)
+                for line in lines:
+                    print(line, flush=True)
+                self._lines_printed = min(len(lines), 7)
 
             # 确保所有输出都被刷新
             sys.stdout.flush()
@@ -414,10 +428,19 @@ def list_targets(home: str, udir: str, udisk: str) -> None:
 
 def count_files_in_directory(scan_path: str,
                              progress: Optional[ProgressDisplay] = None,
-                             excludes: Optional[list[str]] = None) -> int:
-    """统计目录中的文件数量（用于进度显示）"""
+                             excludes: Optional[list[str]] = None,
+                             update_interval: int = 100) -> int:
+    """统计目录中的文件数量（用于进度显示）
+
+    Args:
+        scan_path: 要扫描的目录路径
+        progress: 进度显示器
+        excludes: 要排除的目录名列表
+        update_interval: 每扫描多少个文件更新一次显示
+    """
     count = 0
     excludes = excludes or []
+    last_update_count = 0
 
     try:
         for entry in os.listdir(scan_path):
@@ -443,7 +466,12 @@ def count_files_in_directory(scan_path: str,
                     progress.add_scanned(entry)
             elif is_dir:
                 # 递归统计子目录
-                count += count_files_in_directory(full_path, progress, excludes)
+                count += count_files_in_directory(full_path, progress, excludes, update_interval)
+
+            # 定期更新显示（每 update_interval 个文件）
+            if progress and (count - last_update_count) >= update_interval:
+                progress._update_display("scan", force=True)
+                last_update_count = count
     except (PermissionError, FileNotFoundError):
         pass
 
@@ -455,12 +483,20 @@ def count_files_in_directory(scan_path: str,
 #===============================================================================
 
 def scan_dotfiles_directory(scan_path: str, base_path: str,
-                           progress: Optional[ProgressDisplay] = None) -> list[str]:
+                           progress: Optional[ProgressDisplay] = None,
+                           update_interval: int = 50) -> list[str]:
     """递归扫描 .* 目录，非递归扫描其他目录
+
+    Args:
+        scan_path: 要扫描的目录路径
+        base_path: 基础路径（用于计算相对路径）
+        progress: 进度显示器
+        update_interval: 每扫描多少个文件更新一次显示
 
     返回: 文件路径列表（相对于 scan_path）
     """
     result = []
+    last_update_count = 0
 
     try:
         entries = os.listdir(scan_path)
@@ -504,6 +540,11 @@ def scan_dotfiles_directory(scan_path: str, base_path: str,
         # 更新进度
         if progress:
             progress.add_scanned(entry)
+
+        # 定期更新显示（每 update_interval 个条目）
+        if progress and (len(result) - last_update_count) >= update_interval:
+            progress._update_display("scan", force=True)
+            last_update_count = len(result)
 
     return result
 
@@ -600,7 +641,6 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         progress = ProgressDisplay(quiet=quiet)
 
         if not quiet:
-            print()
             progress.start_scan()
 
         # 扫描 dotfiles
@@ -665,7 +705,7 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         estimated_files = 0
 
     if includes != "DOTFILES" and os.path.isdir(full_src) and not quiet:
-        print()
+        # 不打印空行，让进度显示器自己处理布局
         progress.start_scan()
         # 统计文件数量
         exclude_list = excludes.split() if excludes else []
