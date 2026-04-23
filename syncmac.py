@@ -23,6 +23,8 @@ syncmac - 个人文件同步工具 v2
 @license      Internal use only
 
 版本历史:
+  v2.5.5 (2026-04-23)
+     - 自动提交：代码调整
   v2.5.4 (2026-04-23)
      - 自动提交：syncmac.py: 0 行新增, 0 行删除
   v2.5.3 (2026-04-23)
@@ -132,7 +134,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.5.4"
+VERSION = "2.5.5"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -304,7 +306,7 @@ class ProgressDisplay:
                 elapsed = time.time() - self.start_time if self.start_time else 0
                 speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
 
-                # 主状态行
+                # 只显示主状态行（单行模式）
                 if self.current_transferring:
                     current_file_display = self._shorten_path(self.current_transferring, max_length=40)
                     if self.transfer_progress:
@@ -318,11 +320,6 @@ class ProgressDisplay:
                         # 没有文件传输时，显示已用时间，让用户知道程序在运行
                         lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} (已检查 {elapsed:.1f}s)")
 
-                if self.recent_synced:
-                    lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
-                    for f in self.recent_synced[-5:]:
-                        lines.append(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
-
             # 添加额外消息
             if message:
                 lines.append(message)
@@ -333,9 +330,9 @@ class ProgressDisplay:
             transfer_state_changed = is_transfer_state != was_transfer_state
 
             # 打印内容
-            # 扫描阶段：单行动态更新（在同一位置覆盖）
-            # 同步阶段：使用原来的多行逻辑
-            if phase == "scan":
+            # 统一使用单行动态更新（\r 覆盖模式）
+            # 这样不会影响前面已显示的信息
+            if phase in ("scan", "sync"):
                 # 第一次调用时添加空行分隔
                 if self._lines_printed == 0:
                     print()  # 空行分隔
@@ -344,36 +341,6 @@ class ProgressDisplay:
                     print(f"\r\033[K{lines[0]}", end="", flush=True)
                 self._lines_printed = 1
                 self._was_transferring = False
-            elif phase == "sync":
-                # 同步阶段：每次都清除并重新打印所有内容
-                # 简单可靠，避免光标位置混乱
-
-                # 清除之前的所有行
-                clear_count = max(self._lines_printed, self._max_lines_printed)
-                if clear_count > 0:
-                    for _ in range(clear_count):
-                        print("\033[1A\033[2K", end="", flush=True)
-
-                # 第一次调用时添加空行分隔
-                if self._lines_printed == 0:
-                    print()  # 空行分隔
-
-                # 打印主状态行
-                if lines:
-                    print(lines[0], flush=True)
-
-                # 打印文件列表区域（如果有的话）
-                is_transfer_state = bool(phase == "sync" and self.current_transferring)
-                if self.recent_synced and not is_transfer_state:
-                    print(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
-                    for f in self.recent_synced[-5:]:
-                        print(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
-
-                # 更新行数：1（主状态）+ 1（标题）+ len（文件）
-                file_list_lines = (1 + len(self.recent_synced)) if (self.recent_synced and not is_transfer_state) else 0
-                self._lines_printed = 1 + file_list_lines
-                self._max_lines_printed = max(self._max_lines_printed, self._lines_printed)
-                self._was_transferring = is_transfer_state
             else:
                 # 其他阶段
                 for line in lines:
@@ -404,7 +371,7 @@ class ProgressDisplay:
         self._update_display("scan")
 
     def start_sync(self) -> None:
-        """开始同步阶段"""
+        """开始同步阶段 - 初始化同步状态并显示"""
         self.start_time = time.time()
         self.sync_count = 0
         self.recent_synced = []
