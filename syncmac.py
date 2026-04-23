@@ -23,6 +23,8 @@ syncmac - 个人文件同步工具 v2
 @license      Internal use only
 
 版本历史:
+  v2.5.7 (2026-04-23)
+     - 自动提交：syncmac.py: +3/-4 行
   v2.5.6 (2026-04-23)
      - 自动提交：syncmac.py: +4 行
   v2.5.5 (2026-04-23)
@@ -136,7 +138,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.5.6"
+VERSION = "2.5.7"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -312,13 +314,12 @@ class ProgressDisplay:
                 elapsed = time.time() - self.start_time if self.start_time else 0
                 speed = f"{self.sync_count / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
 
-                # 只显示主状态行（单行模式）
+                # 只显示主状态行（不附加文件名，文件名由 add_synced 单独打印）
                 if self.current_transferring:
-                    current_file_display = self._shorten_path(self.current_transferring, max_length=40)
                     if self.transfer_progress:
-                        lines.append(f"{ANSI.GREEN}{spinner} 正在传输...{ANSI.RESET} ({self.transfer_progress}) {ANSI.DIM}{current_file_display}{ANSI.RESET}")
+                        lines.append(f"{ANSI.GREEN}{spinner} 正在传输...{ANSI.RESET} ({self.transfer_progress})")
                     else:
-                        lines.append(f"{ANSI.GREEN}{spinner} 正在传输大文件...{ANSI.RESET} {ANSI.DIM}{current_file_display}{ANSI.RESET}")
+                        lines.append(f"{ANSI.GREEN}{spinner} 正在传输大文件...{ANSI.RESET}")
                 else:
                     if self.sync_count > 0:
                         lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
