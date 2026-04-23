@@ -23,6 +23,8 @@ syncmac - 个人文件同步工具 v2
 @license      Internal use only
 
 版本历史:
+  v2.5.4 (2026-04-23)
+     - 自动提交：syncmac.py: 0 行新增, 0 行删除
   v2.5.3 (2026-04-23)
      - 自动提交：syncmac.py: 0 行新增, 0 行删除
   v2.5.2 (2026-04-23)
@@ -130,7 +132,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.5.3"
+VERSION = "2.5.4"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -413,6 +415,8 @@ class ProgressDisplay:
         # 不清除之前的输出（目标信息、扫描完成信息等）
         # 只重置行数，表示新的进度显示区域开始
         self._lines_printed = 0
+        # 重要：也重置 _max_lines_printed，避免清除到之前阶段的内容
+        self._max_lines_printed = 0
         # 重置传输状态
         self._was_transferring = False
         # 调用 _update_display 来显示初始状态
