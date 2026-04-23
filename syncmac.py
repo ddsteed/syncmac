@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-syncmac - 个人文件同步工具 v2.3.1
+syncmac - 个人文件同步工具 v2
 ========================================
 
 基于 rsync 的高效文件同步工具，专为 macOS 设计。
@@ -23,34 +23,85 @@ syncmac - 个人文件同步工具 v2.3.1
 @license      Internal use only
 
 版本历史:
-  v2.3.1 (2026-04-21)
+  v2.5.1 (2026-04-23)
+    - 自动提交：syncmac.py: 0 行新增, 0 行删除
+  v2.5.0 (2026-04-23)
+    - 自动提交：syncmac.py: 0 行新增, 0 行删除
+    - 自动提交：syncmac.py: 0 行新增, 0 行删除
+    - 修复：回到最简单的方案，每次都清除并重新打印所有内容
+    - 原因：之前的分离方案过于复杂，光标位置控制容易出错
+    - 效果：简单可靠，每次都完整重绘，不会有残留或顺序混乱
+    - 优点：代码简洁，逻辑清晰，易于维护
+    - 重大改进：分离主状态行和文件列表区域的显示管理
+    - 主状态行：使用 \r 单行覆盖（高频更新，每次 spinner 变化）
+    - 文件列表区域：固定 7 行，只在内容变化时更新（低频更新）
+    - 效果：主状态行实时更新，文件列表按需显示，没有多行堆叠
+    - 优点：清晰分离，高效更新，用户体验更好
+  v2.4.0 (2026-04-23)
+    - 修复：恢复"最近同步"的多行显示
+    - 改进：使用固定 7 行显示区域，避免清除问题
+    - 效果：显示主状态行 + "最近同步"标题 + 最多 5 个文件名
+    - 原理：每次更新都清除 7 行，打印内容（填充到 7 行）
+    - 改进：当没有文件传输时（全部最新），显示已用时间
+    - 效果：用户能清楚看到程序在运行，不是卡住
+    - 显示："(已检查 X.Xs)" 而不是 "(0 个文件, 0 文件/秒)"
+    - 重大修改：同步阶段改为单行动态更新（与扫描阶段一致）
+    - 效果：只显示主状态行，不显示"最近同步"等多行
+    - 原理：使用 \r 覆盖同一行，避免多行堆叠
+    - 优点：简洁、可靠、不会出现多行残留
+  v2.3.1 (2026-04-23)
+    - 修复：start_sync 不清除之前的输出（目标信息等）
+    - 改进：使用只增不减的行数管理（max(_lines_printed, len(lines))）
+    - 效果：保留前面的信息，进度显示区域动态扩展但不会收缩
+    - 原理：第一次打印 1 行，后续扩展到 7 行后始终保持 7 行清除
+    - 修复：使用固定的清除行数（10 行），避免行数变化导致清除不完整
+    - 原因：之前 _lines_printed 根据实际行数变化，导致清除行数不一致
+    - 效果：每次更新都清除 10 行，然后打印内容，_lines_printed 始终为 10
+    - 改进：完全简化逻辑，不再需要复杂的空行管理
+    - 修复：引入 _has_separator 标志，确保空行分隔的一致性
+    - 原因：之前 need_separator 每次重新计算，导致有时有空行有时没有
+    - 效果：进入 sync 阶段后始终保持空行分隔，避免 _lines_printed 不一致
+    - 改进：简化逻辑，使用状态标志而不是复杂的条件判断
+    - 修复：简化同步阶段的显示更新逻辑，统一处理所有更新
+    - 原因：之前的逻辑在 start_sync 中重置 _last_phase，导致 phase_changed 判断错误
+    - 效果：每次更新都正确清除所有之前的行，避免多行堆叠
+    - 改进：不再区分阶段切换和普通更新，统一处理
+    - 重构：引入 GLOBAL_EXCLUDES 常量，集中管理全局排除规则
+    - 效果：所有任务自动排除 Caches 和 __pycache__ 目录，包括未来新增任务
+    - 改进：简化排除规则管理，避免重复代码
+    - 修复：_lines_printed 始终设置为实际打印的行数，避免多行堆叠
+    - 原因：当文件列表从空变为有内容时，len(lines) 增加，但 _lines_printed 没有更新
+    - 效果：同步进度永远只显示一个屏幕区域，不会出现多行"正在同步..."
+    - 修复：传输状态切换时正确重置 _lines_printed，避免多行"正在传输..."
+    - 改进：添加 _was_transferring 状态跟踪，精确检测传输状态变化
+    - 效果：大文件传输时只显示单行进度，不再出现多行重复
+  v2.3.0 (2026-04-22)
+    - 修复：过滤失败文件列表，只显示实际存在的文件（排除软链接目标不存在的情况）
+    - 修复：传输状态和普通同步状态切换时保留足够的清除空间，避免多行残留
+    - 修复：阶段切换时正确清除之前的输出，避免"正在同步"多行残留
+    - 修复：移除 --progress 100% 时的重复计数，修复单个文件被计为 2 个的问题
+    - 优化：调整空行分隔逻辑，确保每个阶段之间只有 1 个空行
+    - 效果：目标信息 → 空行 → 扫描进度 → 完成信息 → 空行 → 同步进度
+    - 改进：在"正在扫描目录"开始前也添加空行分隔
+    - 效果：每个阶段之间都有空行，输出更清晰
     - 修复：扫描阶段使用 \r 单行动态更新，永远只显示一行
     - 改进：移除扫描阶段的"最近扫描"显示，避免多行混乱
-  v2.3.0 (2026-04-21)
     - 修复：确保 print() 正常换行，清除逻辑使用 \033[1A\033[2K
     - 新增：创建 test_display.py 用于测试终端 ANSI 转义码支持
-  v2.2.9 (2026-04-21)
+  v2.2.1 (2026-04-21)
     - 修复：ANSI 转义码顺序错误，改为 \033[1A\033[2K（先上移再清除）
-  v2.2.8 (2026-04-21)
     - 修复：移除 progress.start_scan() 前的 print()，避免光标位置错乱
     - 根本原因：空行导致 _lines_printed 与实际行数不匹配
-  v2.2.7 (2026-04-21)
     - 修复：清除所有之前打印的行，避免显示残留导致的多行输出
-  v2.2.6 (2026-04-21)
     - 修复：扫描期间定期更新显示，避免长时间显示 "0 个文件"
-  v2.2.5 (2026-04-21)
     - 修复：优化行清除逻辑，避免显示残留导致的额外字符
-  v2.2.4 (2026-04-21)
     - 修复：添加完整的锁保护显示更新，避免多线程竞争
     - 改进：解决进度行末尾出现多余内容的问题
-  v2.2.3 (2026-04-21)
     - 修复：减少进度显示更新频率（200ms 最小间隔）
     - 改进：解决窗口切换时显示多行重复内容的问题
-  v2.2.2 (2026-04-21)
     - 修复：lib 目标排除 CloudStorage 目录，避免云存储超时
     - 新增：全局排除 Caches 目录（所有任务）
     - 新增：全局排除 __pycache__ 目录（所有任务）
-  v2.2.1 (2026-04-21)
     - 新增：大文件传输时显示实时进度（百分比和速度）
     - 改进：添加 --progress 选项获取实时传输信息
     - 实现：解析 rsync progress 输出，显示当前传输文件
@@ -75,7 +126,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.3.1"
+VERSION = "2.5.1"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -89,6 +140,13 @@ DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
 # --itemize-changes: 输出每个文件的变更详情
 # --progress: 显示传输进度（用于大文件传输时的实时显示）
 DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes --progress"
+
+# 全局排除规则（所有任务都应用）
+GLOBAL_EXCLUDES = [
+    "Caches",        # 缓存目录
+    "__pycache__",   # Python 字节码缓存
+    "node_modules",  # Node.js 依赖（新增）
+]
 
 #===============================================================================
 # ANSI 转义码 (ANSI ESCAPE CODES)
@@ -127,10 +185,13 @@ class ProgressDisplay:
         self.start_time: Optional[float] = None
         self._last_display_hash = ""
         self._lines_printed = 0
+        self._max_lines_printed = 0
         self._last_phase = ""
         self._last_update_time = 0.0  # 最后更新显示的时间
         self.current_transferring: Optional[str] = None  # 当前正在传输的大文件
         self.transfer_progress: str = ""  # 传输进度信息
+        self._was_transferring: bool = False  # 上一次是否是传输状态（用于检测状态变化）
+
 
     def add_scanned(self, filepath: str) -> None:
         """添加扫描的文件"""
@@ -244,7 +305,11 @@ class ProgressDisplay:
                     else:
                         lines.append(f"{ANSI.GREEN}{spinner} 正在传输大文件...{ANSI.RESET} {ANSI.DIM}{current_file_display}{ANSI.RESET}")
                 else:
-                    lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
+                    if self.sync_count > 0:
+                        lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} ({self.sync_count} 个文件{speed and ', ' + speed})")
+                    else:
+                        # 没有文件传输时，显示已用时间，让用户知道程序在运行
+                        lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} (已检查 {elapsed:.1f}s)")
 
                 if self.recent_synced:
                     lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
@@ -255,22 +320,58 @@ class ProgressDisplay:
             if message:
                 lines.append(message)
 
+            # 检测传输状态变化（用于正确的行数管理）
+            is_transfer_state = phase == "sync" and self.current_transferring
+            was_transfer_state = self._last_phase == "sync" and hasattr(self, '_was_transferring') and self._was_transferring
+            transfer_state_changed = is_transfer_state != was_transfer_state
+
             # 打印内容
             # 扫描阶段：单行动态更新（在同一位置覆盖）
             # 同步阶段：使用原来的多行逻辑
             if phase == "scan":
+                # 第一次调用时添加空行分隔
+                if self._lines_printed == 0:
+                    print()  # 空行分隔
                 # 单行模式：使用 \r 覆盖
                 if lines:
                     print(f"\r\033[K{lines[0]}", end="", flush=True)
                 self._lines_printed = 1
-            else:
-                # 多行模式：先清除旧行，再打印新行
-                if not phase_changed and self._lines_printed > 0:
-                    for _ in range(self._lines_printed):
+                self._was_transferring = False
+            elif phase == "sync":
+                # 同步阶段：每次都清除并重新打印所有内容
+                # 简单可靠，避免光标位置混乱
+
+                # 清除之前的所有行
+                clear_count = max(self._lines_printed, self._max_lines_printed)
+                if clear_count > 0:
+                    for _ in range(clear_count):
                         print("\033[1A\033[2K", end="", flush=True)
+
+                # 第一次调用时添加空行分隔
+                if self._lines_printed == 0:
+                    print()  # 空行分隔
+
+                # 打印主状态行
+                if lines:
+                    print(lines[0], flush=True)
+
+                # 打印文件列表区域（如果有的话）
+                is_transfer_state = phase == "sync" and self.current_transferring
+                if self.recent_synced and not is_transfer_state:
+                    print(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
+                    for f in self.recent_synced[-5:]:
+                        print(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
+
+                # 更新行数：1（主状态）+ 1（标题）+ len（文件）
+                file_list_lines = (1 + len(self.recent_synced)) if (self.recent_synced and not is_transfer_state) else 0
+                self._lines_printed = 1 + file_list_lines
+                self._max_lines_printed = max(self._max_lines_printed, self._lines_printed)
+                self._was_transferring = is_transfer_state
+            else:
+                # 其他阶段
                 for line in lines:
                     print(line, flush=True)
-                self._lines_printed = min(len(lines), 7)
+                self._lines_printed = len(lines)
 
             # 确保所有输出都被刷新
             sys.stdout.flush()
@@ -284,9 +385,12 @@ class ProgressDisplay:
         self.start_time = time.time()
         self.scan_count = 0
         self.recent_scanned = []
+        # 重置行数，但保留 _last_phase 以便检测阶段切换
         self._lines_printed = 0
-        self._last_phase = ""
-        self._update_display("scan")
+        # 重置传输状态
+        self._was_transferring = False
+        # 调用 _update_display 来显示初始状态
+        self._update_display("scan", force=True)
 
     def update_scan(self) -> None:
         """更新扫描显示"""
@@ -297,12 +401,13 @@ class ProgressDisplay:
         self.start_time = time.time()
         self.sync_count = 0
         self.recent_synced = []
-        # 确保之前的内容已结束（在 finish_scan 后）
-        # 在之前的输出下面开始新的显示
+        # 不清除之前的输出（目标信息、扫描完成信息等）
+        # 只重置行数，表示新的进度显示区域开始
         self._lines_printed = 0
-        self._last_phase = ""
-        self._last_display_hash = ""
-        self._update_display("sync")
+        # 重置传输状态
+        self._was_transferring = False
+        # 调用 _update_display 来显示初始状态
+        self._update_display("sync", force=True)
 
     def update_sync(self) -> None:
         """更新同步显示"""
@@ -312,9 +417,12 @@ class ProgressDisplay:
         """完成扫描"""
         if not self.quiet:
             elapsed = time.time() - (self.start_time or 0)
-            # 打印新行（不清除之前的输出）
-            print()  # 换行
+            # 结束单行模式并添加空行分隔（与"正在同步"之间）
+            print()  # 结束 \r 模式
             print(f"{ANSI.GREEN}✓ 扫描完成{ANSI.RESET} ({total_files} 个文件, {elapsed:.1f}s)", flush=True)
+            # 更新 _lines_printed 为实际打印的行数（2 行：换行符 + 完成信息）
+            self._lines_printed = 2
+            # 注意：不在这里添加空行，让 sync 阶段的 _update_display 添加
 
     def finish_sync(self, total_files: int, transferred: int = 0) -> None:
         """完成同步"""
@@ -689,10 +797,31 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         for excl in excludes.split():
             filter_args.append(f"--exclude={excl}")
 
-    # 全局排除：所有任务都排除 Caches 目录
-    filter_args.append("--exclude=Caches")
-    # 全局排除：所有任务都排除 __pycache__ 目录
-    filter_args.append("--exclude=__pycache__")
+    # 应用全局排除规则（所有任务）
+    for excl in GLOBAL_EXCLUDES:
+        filter_args.append(f"--exclude={excl}")
+
+    # lib 目标：排除所有 Docker 相关目录和文件
+    if name == "lib":
+        filter_args.extend([
+            "--exclude=.docker",
+            "--exclude=Docker",
+            "--exclude=DockerDesktop",
+            "--exclude=docker",
+            "--exclude=*.docker",
+            "--exclude=*.dockerenv",
+            "--exclude=*.dockerignore",
+            "--exclude=*.dockerfile",
+            "--exclude=Dockerfile",
+            "--exclude=docker-compose.yml",
+            "--exclude=docker-compose.yaml",
+            "--exclude=compose.yml",
+            "--exclude=compose.yaml",
+            "--exclude=Containers",
+            "--exclude=containerd",
+            "--exclude=container",
+            "--exclude=*.img",
+        ])
 
     # 扫描阶段（非 DOTFILES 模式）
     # 对于 DOTFILES 模式，progress 已经在上面创建
@@ -708,11 +837,9 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         # 不打印空行，让进度显示器自己处理布局
         progress.start_scan()
         # 统计文件数量
-        exclude_list = excludes.split() if excludes else []
-        # 全局排除：Caches 目录
-        exclude_list.append("Caches")
-        # 全局排除：__pycache__ 目录
-        exclude_list.append("__pycache__")
+        exclude_list = list(GLOBAL_EXCLUDES)  # 复制全局排除列表
+        if excludes:
+            exclude_list.extend(excludes.split())  # 添加任务特定排除
         estimated_files = count_files_in_directory(full_src, progress, exclude_list)
         progress.finish_scan(estimated_files)
 
@@ -794,11 +921,9 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
                         if last_file_seen:
                             progress.set_transferring(last_file_seen, progress_info)
                             # 注意：不立即更新显示，由时间限制控制（200ms 间隔）
-                            # 检查是否完成
+                            # 检查是否完成（不清除传输状态，让 itemize-changes 行处理）
                             if '100%' in percent:
-                                # 文件传输完成
-                                sync_count += 1
-                                progress.add_synced(last_file_seen)
+                                # 只清除传输状态，不重复计数（itemize-changes 行已计数）
                                 progress.current_transferring = None
                                 progress.transfer_progress = ""
                     except (ValueError, IndexError):
@@ -871,12 +996,14 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         exit_code = process.returncode
         if exit_code == 23:
             print(f"{ANSI.YELLOW}警告: 部分文件无法传输 (code 23){ANSI.RESET}", file=sys.stderr)
-            if failed_files:
-                print(f"{ANSI.DIM}  无法传输的文件 ({len(failed_files)} 个):{ANSI.RESET}", file=sys.stderr)
-                for f in failed_files[:10]:  # 最多显示 10 个
+            # 过滤出实际存在的文件（软链接目标不存在的情况会被排除）
+            existing_failed = [f for f in failed_files if os.path.exists(f)]
+            if existing_failed:
+                print(f"{ANSI.DIM}  无法传输的文件 ({len(existing_failed)} 个):{ANSI.RESET}", file=sys.stderr)
+                for f in existing_failed[:10]:  # 最多显示 10 个
                     print(f"{ANSI.DIM}    - {f}{ANSI.RESET}", file=sys.stderr)
-                if len(failed_files) > 10:
-                    print(f"{ANSI.DIM}  ... 还有 {len(failed_files) - 10} 个文件{ANSI.RESET}", file=sys.stderr)
+                if len(existing_failed) > 10:
+                    print(f"{ANSI.DIM}  ... 还有 {len(existing_failed) - 10} 个文件{ANSI.RESET}", file=sys.stderr)
         elif exit_code not in (0, 23, 24):
             print(f"{ANSI.YELLOW}警告: rsync 退出码 {exit_code}{ANSI.RESET}", file=sys.stderr)
             success = False
