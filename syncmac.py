@@ -23,6 +23,8 @@ syncmac - 个人文件同步工具 v2
 @license      Internal use only
 
 版本历史:
+  v2.5.6 (2026-04-23)
+     - 自动提交：syncmac.py: +4 行
   v2.5.5 (2026-04-23)
      - 自动提交：代码调整
   v2.5.4 (2026-04-23)
@@ -134,7 +136,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.5.5"
+VERSION = "2.5.6"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -220,6 +222,10 @@ class ProgressDisplay:
             # 清除当前传输文件标记
             self.current_transferring = None
             self.transfer_progress = ""
+
+            # 立即打印同步的文件名（追加模式，不影响前面的输出）
+            if not self.quiet:
+                print(f"  {ANSI.DIM}{self._shorten_path(filepath)}{ANSI.RESET}", flush=True)
 
     def set_transferring(self, filepath: str, progress_info: str = "") -> None:
         """设置当前正在传输的文件"""
