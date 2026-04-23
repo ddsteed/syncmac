@@ -145,7 +145,8 @@ DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes --progress"
 GLOBAL_EXCLUDES = [
     "Caches",        # 缓存目录
     "__pycache__",   # Python 字节码缓存
-    "node_modules",  # Node.js 依赖（新增）
+    "node_modules",  # Node.js 依赖
+    ".venv",         # Python 虚拟环境
 ]
 
 #===============================================================================
@@ -468,7 +469,7 @@ def get_target_config(target: str, home: str) -> str:
         "doc": f"{home}/Documents|{home}",
         "init": f"{home}/Init|{home}",
         "lib": f"{home}/Library|{home}|Mobile Documents CloudStorage",
-        "pic": f"{home}/Pictures|{home}",
+        "pic": f"{home}/Pictures|{home}|iPod Photo Cache",
         "res": f"{home}/Research|{home}",
         "work": f"{home}/Work|{home}",
         "journal": "JOURNALS|",
