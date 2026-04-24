@@ -23,25 +23,11 @@ syncmac - 个人文件同步工具 v2
 @license      Internal use only
 
 版本历史:
-  v2.5.8 (2026-04-23)
-     - 自动提交：syncmac.py: +28/-10 行
-  v2.5.7 (2026-04-23)
-     - 自动提交：syncmac.py: +3/-4 行
-  v2.5.6 (2026-04-23)
-     - 自动提交：syncmac.py: +4 行
-  v2.5.5 (2026-04-23)
-     - 自动提交：代码调整
-  v2.5.4 (2026-04-23)
-     - 自动提交：syncmac.py: 0 行新增, 0 行删除
-  v2.5.3 (2026-04-23)
-     - 自动提交：syncmac.py: 0 行新增, 0 行删除
-  v2.5.2 (2026-04-23)
-     - 自动提交：syncmac.py: 0 行新增, 0 行删除
-  v2.5.1 (2026-04-23)
-    - 自动提交：syncmac.py: 0 行新增, 0 行删除
+  v2.5.1 (2026-04-24)
+     - 修复：在 add_synced() 和 set_transferring() 中使用 force=True 强制更新显示
+     - 原因：解决大文件传输时偶尔出现多行"正在同步..."的问题
+     - 原理：状态变化时立即更新，减少与后台 spinner 线程的竞争窗口
   v2.5.0 (2026-04-23)
-    - 自动提交：syncmac.py: 0 行新增, 0 行删除
-    - 自动提交：syncmac.py: 0 行新增, 0 行删除
     - 修复：回到最简单的方案，每次都清除并重新打印所有内容
     - 原因：之前的分离方案过于复杂，光标位置控制容易出错
     - 效果：简单可靠，每次都完整重绘，不会有残留或顺序混乱
@@ -140,7 +126,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.5.8"
+VERSION = "2.5.1"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -226,12 +212,16 @@ class ProgressDisplay:
             # 清除当前传输文件标记
             self.current_transferring = None
             self.transfer_progress = ""
+        # 在锁外强制更新显示，避免死锁
+        self._update_display("sync", force=True)
 
     def set_transferring(self, filepath: str, progress_info: str = "") -> None:
         """设置当前正在传输的文件"""
         with self.lock:
             self.current_transferring = filepath
             self.transfer_progress = progress_info
+        # 在锁外强制更新显示，避免死锁
+        self._update_display("sync", force=True)
 
     def _shorten_path(self, path: str, max_length: int = 60) -> str:
         """缩短路径显示"""
@@ -325,7 +315,7 @@ class ProgressDisplay:
                         # 没有文件传输时，显示已用时间，让用户知道程序在运行
                         lines.append(f"{ANSI.GREEN}{spinner} 正在同步...{ANSI.RESET} (已检查 {elapsed:.1f}s)")
 
-                # 添加最近同步的文件列表（最多5个）
+                # 添加最近同步的文件列表（最多 5 个）
                 if self.recent_synced:
                     lines.append(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
                     for f in self.recent_synced[-5:]:
@@ -350,7 +340,7 @@ class ProgressDisplay:
                 self._lines_printed = 1
                 self._was_transferring = False
             elif phase == "sync":
-                # 同步阶段：多行显示（主状态 + 最近5个文件）
+                # 同步阶段：多行显示（主状态 + 最近 5 个文件）
                 # 清除之前的行
                 clear_count = self._lines_printed
                 if clear_count > 0:
