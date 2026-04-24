@@ -443,20 +443,9 @@ class ProgressDisplay:
                 # 有文件被传输
                 speed = f"{transferred / max(elapsed, 1):.0f} 文件/秒" if elapsed > 0 else ""
                 print(f"{ANSI.GREEN}✓ 同步完成{ANSI.RESET} ({transferred} 个文件, {elapsed:.1f}s{speed and ', ' + speed})")
-                # 显示最后同步的文件
-                if self.recent_synced:
-                    print(f"{ANSI.DIM}  最近同步:{ANSI.RESET}")
-                    for f in self.recent_synced[-5:]:
-                        print(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
             elif total_files > 0:
                 # 检查了文件但没有传输（全部最新）
                 print(f"{ANSI.GREEN}✓ 检查完成{ANSI.RESET} ({total_files} 个文件, 全部最新, {elapsed:.1f}s)")
-                # 显示最后扫描的文件（代替最近同步的文件）
-                files_to_show = self.recent_synced if self.recent_synced else self.recent_scanned
-                if files_to_show:
-                    print(f"{ANSI.DIM}  最近检查:{ANSI.RESET}")
-                    for f in files_to_show[-5:]:
-                        print(f"    {ANSI.DIM}{self._shorten_path(f)}{ANSI.RESET}")
             else:
                 print(f"{ANSI.GREEN}✓ 完成{ANSI.RESET} ({elapsed:.1f}s)")
 
