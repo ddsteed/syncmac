@@ -166,7 +166,7 @@ if self.recent_synced:
 2. **同步阶段**：
    - 动画 spinner
    - 已同步文件数 / 传输速度
-   - 最近同步的 5 个文件（无传输时显示"已检查 X.Xs"）
+   - 无传输时显示"已检查 X.Xs"（v2.5.x 移除了最近同步文件列表显示）
 
 #### 线程安全
 
@@ -239,7 +239,7 @@ else:
 ### 8. 全局排除规则
 
 ```python
-GLOBAL_EXCLUDES = ["Caches", "__pycache__", "node_modules"]
+GLOBAL_EXCLUDES = ["Caches", "__pycache__", "node_modules", ".venv"]
 ```
 
 所有任务自动应用，无需逐个配置。

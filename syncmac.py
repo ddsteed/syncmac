@@ -126,7 +126,7 @@ from typing import Optional
 # 配置常量 (CONFIGURATION)
 #===============================================================================
 
-VERSION = "2.5.1"
+VERSION = "2.5.3"
 DEFAULT_HOME = "fengh"
 DEFAULT_UDIR = "/Users"
 DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
@@ -139,7 +139,7 @@ DEFAULT_UDISK = "/Volumes/BACKUP/MAC"
 # --delete: 删除目标中多余的文件
 # --itemize-changes: 输出每个文件的变更详情
 # --progress: 显示传输进度（用于大文件传输时的实时显示）
-DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes --progress"
+DEFAULT_RSYNC_OPTS = "-aKvz --delete --itemize-changes --progress --ignore-missing-args"
 
 # 全局排除规则（所有任务都应用）
 GLOBAL_EXCLUDES = [
@@ -566,7 +566,7 @@ def count_files_in_directory(scan_path: str,
             if progress and (count - last_update_count) >= update_interval:
                 progress._update_display("scan", force=True)
                 last_update_count = count
-    except (PermissionError, FileNotFoundError):
+    except (PermissionError, FileNotFoundError, InterruptedError):
         pass
 
     return count
@@ -594,7 +594,7 @@ def scan_dotfiles_directory(scan_path: str, base_path: str,
 
     try:
         entries = os.listdir(scan_path)
-    except (PermissionError, FileNotFoundError) as e:
+    except (PermissionError, FileNotFoundError, InterruptedError):
         return result
 
     for entry in entries:
@@ -722,7 +722,7 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
 
     if not quiet:
         print(f"{ANSI.CYAN}→ 同步: {name}{ANSI.RESET}")
-        print(f"  源: {full_src}")
+        print(f"  源:   {full_src}")
         print(f"  目标: {full_dst}")
 
     # 构建排除规则
@@ -742,6 +742,27 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
 
         if not quiet:
             progress.finish_scan(len(dotfiles))
+
+        if not dotfiles:
+            print("  没有找到需要同步的文件")
+            return True
+
+                  # 过滤掉扫描后已不存在的文件（避免 code 23 错误）
+        filtered_dotfiles = []
+        for filepath in dotfiles:
+              # 去掉 "./" 前缀（注意：不能用 lstrip，它会逐个剥离字符）
+            if filepath.startswith("./"):
+                stripped = filepath[2:]
+            elif filepath.startswith("."):
+                stripped = filepath
+            else:
+                stripped = filepath.lstrip("./")
+            if stripped.endswith("/"):
+                stripped = stripped.rstrip("/")
+            full = os.path.join(full_src.rstrip("/"), stripped)
+            if os.path.exists(full) or os.path.islink(full):
+                filtered_dotfiles.append(filepath)
+        dotfiles = filtered_dotfiles
 
         if not dotfiles:
             print("  没有找到需要同步的文件")
@@ -864,88 +885,194 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         progress_thread = threading.Thread(target=update_progress, daemon=True)
         progress_thread.start()
 
-        # 执行 rsync
+        # 执行 rsync（使用非阻塞读取，避免真正卡住）
+        # 使用 select 来实现带超时的读取，而不是强制终止进程
+        import select
+
         process = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True
+            text=True,
+            encoding='utf-8',
+            errors='replace',  # 替换无法解码的字符，避免 UnicodeDecodeError
+            bufsize=1  # 行缓冲
         )
 
-        # 解析输出以更新进度
-        # --itemize-changes 输出格式: "*deleting file" 或 ">f..t...... file"
-        # --progress 输出格式: "1.23M  50%  1.23MB/s 0:00:05 filename"
+        # 用于监控线程的状态和当前处理的文件
+        monitor_state = {
+            "warned": False,
+            "start_time": time.time(),
+            "current_file": None,  # 当前正在处理的文件
+            "current_progress": ""  # 当前进度信息
+        }
+
+        def monitor_process():
+            """监控 rsync 进程，如果 60 秒无输出则提示一次"""
+            while not stop_progress.is_set():
+                time.sleep(5)
+                if not monitor_state["warned"] and process.poll() is None:
+                    elapsed = time.time() - monitor_state["start_time"]
+                    if elapsed > 60:
+                        if not quiet:
+                            print(f"\n{ANSI.YELLOW}⚠ 提示: rsync 已运行 {int(elapsed)} 秒，可能正在处理大文件{ANSI.RESET}", file=sys.stderr)
+                            if monitor_state["current_file"]:
+                                progress_info = monitor_state["current_progress"]
+                                if progress_info:
+                                    print(f"{ANSI.DIM}  当前文件: {monitor_state['current_file']} ({progress_info}){ANSI.RESET}", file=sys.stderr)
+                                else:
+                                    print(f"{ANSI.DIM}  当前文件: {monitor_state['current_file']}{ANSI.RESET}", file=sys.stderr)
+                            else:
+                                print(f"{ANSI.DIM}  进程正常运行中，请耐心等待...{ANSI.RESET}", file=sys.stderr)
+                        monitor_state["warned"] = True
+
+        monitor_thread = threading.Thread(target=monitor_process, daemon=True)
+        monitor_thread.start()
+
+        # 使用 select 实现带超时的非阻塞读取
+        # 超时设置：每次读取最多等待 5 秒，但会循环直到进程结束
+        READ_TIMEOUT = 5
+        stdout_lines = []
+        stderr_lines = []
         sync_count = 0
-        failed_files = []  # 记录无法传输的文件
-        current_file = None  # 当前正在传输的文件
-        total_size = 0  # 总字节数
-        transferred_size = 0  # 已传输字节数
-        last_update_time = time.time()
-
-        # 先解析 stdout（正常传输的文件）
+        failed_files = []
         last_file_seen = None  # 记录最后看到的文件名
-        for raw_line in process.stdout:
-            line = raw_line.strip()
 
-            # 跳过空行和统计信息
-            if not line or line.startswith('sent') or line.startswith('total'):
-                continue
+        try:
+            # 设置 stdout 和 stderr 为非阻塞模式
+            import fcntl
+            for fd in [process.stdout.fileno(), process.stderr.fileno()]:
+                fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+                fcntl.fcntl(fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
 
-            # 调试：打印所有未被处理的行（临时）
-            # 检查是否是 --progress 输出（包含百分比）
-            # 格式: "         32,768   3%    0.00kB/s    0:00:00"
-            if '%' in line and ('MB/s' in line or 'KB/s' in line or 'GB/s' in line or 'B/s' in line or 'kB/s' in line):
-                # 解析进度信息
-                parts = line.split()
-                if len(parts) >= 3:
-                    try:
-                        # 提取百分比和速度信息
-                        percent = parts[1]  # "3%" 或 "100%"
-                        speed = parts[2]  # "0.00kB/s" 或 "968.75MB/s"
-                        progress_info = f"{percent} {speed}"
-                        # 使用之前记录的文件名
-                        if last_file_seen:
-                            progress.set_transferring(last_file_seen, progress_info)
-                            # 注意：不立即更新显示，由时间限制控制（200ms 间隔）
-                            # 检查是否完成（不清除传输状态，让 itemize-changes 行处理）
-                            if '100%' in percent:
-                                # 只清除传输状态，不重复计数（itemize-changes 行已计数）
-                                progress.current_transferring = None
-                                progress.transfer_progress = ""
-                    except (ValueError, IndexError):
-                        pass
-                continue  # 处理完 progress 行，继续
+            # 循环读取输出，直到进程结束
+            while process.poll() is None:
+                # 使用 select 等待数据可读
+                readable, _, _ = select.select(
+                    [process.stdout, process.stderr],
+                    [], [],
+                    READ_TIMEOUT
+                )
 
-            # 解析 itemize-changes 格式
-            # 格式: YXcstpoguax path/to/file
-            # 或: *deleting path/to/file
-            # 关键：立即计数传输的文件，不等待 --progress
-            if line.startswith('*deleting '):
-                filename = line[9:].strip()
-                sync_count += 1
-                progress.add_synced(filename)
-                # 删除操作完成，强制更新显示
-                progress._update_display("sync", force=True)
-            elif line and line[0] in ('>', '<', 'c', '.', '*', 'h'):
-                # 找到第一个空格后的文件名
-                parts = line.split(None, 1)
-                if len(parts) > 1:
-                    filename = parts[1]
-                    # 处理软链接输出: "file -> target"
-                    if ' -> ' in filename:
-                        filename = filename.split(' -> ')[0]
-                    # 记录文件名（用于 --progress 输出）
-                    last_file_seen = filename
-                    # 立即计数传输的文件，不等待 --progress
-                    if line.startswith('>f') or line.startswith('<f') or line.startswith('c'):
-                        sync_count += 1
-                        progress.add_synced(filename)
-                    elif line.startswith('*deleting'):
-                        sync_count += 1
-                        progress.add_synced(filename)
+                for stream in readable:
+                    if stream == process.stdout:
+                        line = stream.readline()
+                        if line:
+                            stdout_lines.append(line)
+                            # 立即解析并更新显示
+                            line_stripped = line.strip()
+
+                            # 跳过空行和统计信息
+                            if not line_stripped or line_stripped.startswith('sent') or line_stripped.startswith('total'):
+                                continue
+
+                            # 检查是否是 --progress 输出（包含百分比）
+                            if '%' in line_stripped and ('MB/s' in line_stripped or 'KB/s' in line_stripped or 'GB/s' in line_stripped or 'B/s' in line_stripped or 'kB/s' in line_stripped):
+                                parts = line_stripped.split()
+                                if len(parts) >= 3:
+                                    try:
+                                        percent = parts[1]
+                                        speed = parts[2]
+                                        progress_info = f"{percent} {speed}"
+                                        monitor_state["current_progress"] = progress_info
+                                        if last_file_seen:
+                                            monitor_state["current_file"] = last_file_seen
+                                            progress.set_transferring(last_file_seen, progress_info)
+                                    except (ValueError, IndexError):
+                                        pass
+                                continue
+
+                            # 解析 itemize-changes 格式
+                            if line_stripped.startswith('*deleting '):
+                                filename = line_stripped[9:].strip()
+                                sync_count += 1
+                                progress.add_synced(filename)
+                                monitor_state["current_file"] = filename
+                                progress._update_display("sync", force=True)
+                            elif line_stripped and line_stripped[0] in ('>', '<', 'c', '.', '*', 'h'):
+                                parts = line_stripped.split(None, 1)
+                                if len(parts) > 1:
+                                    filename = parts[1]
+                                    if ' -> ' in filename:
+                                        filename = filename.split(' -> ')[0]
+                                    last_file_seen = filename
+                                    monitor_state["current_file"] = filename
+                                    if line_stripped.startswith('>f') or line_stripped.startswith('<f') or line_stripped.startswith('c'):
+                                        sync_count += 1
+                                        progress.add_synced(filename)
+
+                    elif stream == process.stderr:
+                        line = stream.readline()
+                        if line:
+                            stderr_lines.append(line)
+
+            # 进程结束后，读取剩余输出
+            remaining_stdout = process.stdout.read()
+            remaining_stderr = process.stderr.read()
+            if remaining_stdout:
+                stdout_lines.append(remaining_stdout)
+            if remaining_stderr:
+                stderr_lines.append(remaining_stderr)
+
+            stdout_data = ''.join(stdout_lines)
+            stderr_data = ''.join(stderr_lines)
+
+        except (ImportError, AttributeError):
+            # select 或 fcntl 不可用（Windows），回退到原来的逐行读取方式
+            # 这种情况下可能会在大文件时"看起来卡住"，但不会强制终止
+            for raw_line in process.stdout:
+                line = raw_line.strip()
+                stdout_lines.append(raw_line)
+                # 立即解析并更新显示
+                if not line or line.startswith('sent') or line.startswith('total'):
+                    continue
+
+                # 检查是否是 --progress 输出（包含百分比）
+                if '%' in line and ('MB/s' in line or 'KB/s' in line or 'GB/s' in line or 'B/s' in line or 'kB/s' in line):
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        try:
+                            percent = parts[1]
+                            speed = parts[2]
+                            progress_info = f"{percent} {speed}"
+                            monitor_state["current_progress"] = progress_info
+                            if last_file_seen:
+                                monitor_state["current_file"] = last_file_seen
+                                progress.set_transferring(last_file_seen, progress_info)
+                        except (ValueError, IndexError):
+                            pass
+                    continue
+
+                # 解析 itemize-changes 格式
+                if line.startswith('*deleting '):
+                    filename = line[9:].strip()
+                    sync_count += 1
+                    progress.add_synced(filename)
+                    monitor_state["current_file"] = filename
+                    progress._update_display("sync", force=True)
+                elif line and line[0] in ('>', '<', 'c', '.', '*', 'h'):
+                    parts = line.split(None, 1)
+                    if len(parts) > 1:
+                        filename = parts[1]
+                        if ' -> ' in filename:
+                            filename = filename.split(' -> ')[0]
+                        last_file_seen = filename
+                        monitor_state["current_file"] = filename
+                        if line.startswith('>f') or line.startswith('<f') or line.startswith('c'):
+                            sync_count += 1
+                            progress.add_synced(filename)
+
+            for line in process.stderr:
+                stderr_lines.append(line)
+
+            stdout_data = ''.join(stdout_lines)
+            stderr_data = ''.join(stderr_lines)
+        finally:
+            stop_progress.set()
+            progress_thread.join(timeout=2)
 
         # 解析 stderr（错误信息）
-        for line in process.stderr:
+        for line in stderr_data.splitlines():
             line = line.strip()
             if not line:
                 continue
@@ -971,10 +1098,6 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
                         if filepath and filepath not in failed_files:
                             failed_files.append(filepath)
 
-        process.wait()
-        stop_progress.set()
-        progress_thread.join(timeout=1)
-
         if not quiet:
             progress.finish_sync(estimated_files, sync_count)
 
@@ -982,14 +1105,14 @@ def sync_target(name: str, home: str, from_path: str, to_path: str,
         exit_code = process.returncode
         if exit_code == 23:
             print(f"{ANSI.YELLOW}警告: 部分文件无法传输 (code 23){ANSI.RESET}", file=sys.stderr)
-            # 过滤出实际存在的文件（软链接目标不存在的情况会被排除）
-            existing_failed = [f for f in failed_files if os.path.exists(f)]
-            if existing_failed:
-                print(f"{ANSI.DIM}  无法传输的文件 ({len(existing_failed)} 个):{ANSI.RESET}", file=sys.stderr)
-                for f in existing_failed[:10]:  # 最多显示 10 个
-                    print(f"{ANSI.DIM}    - {f}{ANSI.RESET}", file=sys.stderr)
-                if len(existing_failed) > 10:
-                    print(f"{ANSI.DIM}  ... 还有 {len(existing_failed) - 10} 个文件{ANSI.RESET}", file=sys.stderr)
+            if failed_files:
+                print(f"{ANSI.DIM}  无法传输的文件 ({len(failed_files)} 个):{ANSI.RESET}", file=sys.stderr)
+                for f in failed_files[:10]:  # 最多显示 10 个
+                    # 标记文件是否存在，方便用户判断
+                    status = "存在" if os.path.exists(f) else "不存在"
+                    print(f"{ANSI.DIM}    - {f} [{status}]{ANSI.RESET}", file=sys.stderr)
+                if len(failed_files) > 10:
+                    print(f"{ANSI.DIM}  ... 还有 {len(failed_files) - 10} 个文件{ANSI.RESET}", file=sys.stderr)
         elif exit_code not in (0, 23, 24):
             print(f"{ANSI.YELLOW}警告: rsync 退出码 {exit_code}{ANSI.RESET}", file=sys.stderr)
             success = False

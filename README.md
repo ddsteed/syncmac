@@ -1,6 +1,6 @@
 # syncmac
 
-> 个人文件同步工具 v2.5.1
+> 个人文件同步工具 v2.5.3
 
 基于 rsync 的高效文件同步工具，专为 macOS 设计，支持本地备份、远程同步和实时进度显示。
 
@@ -31,8 +31,8 @@ chmod +x ~/Work/home1/feng/BIN/syncmac/syncmac.py
 
 # 创建别名（推荐）
 cd ~/bin
-ln -s ~/Work/home1/feng/BIN/syncmac/syncmac.py sb    # 正向同步（本地 → 备份）
-ln -s ~/Work/home1/feng/BIN/syncmac/syncmac.py sbr   # 反向同步（备份 → 本地）
+ln -s ~/Work/home1/feng/BIN/syncmac/syncmac.py sb     # 正向同步（本地 → 备份）
+ln -s ~/Work/home1/feng/BIN/syncmac/syncmac.py sbr    # 反向同步（备份 → 本地）
 ```
 
 ## 使用方法
@@ -53,8 +53,8 @@ python syncmac.py -n -t work
 python syncmac.py -l
 
 # 使用别名
-sb -t kernel            # 本地 → 备份
-sbr -t teaching         # 备份 → 本地
+sb -t kernel             # 本地 → 备份
+sbr -t teaching          # 备份 → 本地
 ```
 
 ### 命令行选项
@@ -121,15 +121,15 @@ sbr -t teaching         # 备份 → 本地
 编辑 `syncmac.py` 中的配置常量：
 
 ```python
-VERSION = "2.5.1"
-DEFAULT_HOME = "fengh"                     # 默认用户名
-DEFAULT_UDIR = "/Users"                    # 用户目录根路径
-DEFAULT_UDISK = "/Volumes/BACKUP/MAC"      # 备份磁盘挂载点
+VERSION = "2.5.3"
+DEFAULT_HOME = "fengh"                      # 默认用户名
+DEFAULT_UDIR = "/Users"                     # 用户目录根路径
+DEFAULT_UDISK = "/Volumes/BACKUP/MAC"       # 备份磁盘挂载点
 
-GLOBAL_EXCLUDES = [                         # 全局排除规则
-    "Caches",
-    "__pycache__",
-    "node_modules",
+GLOBAL_EXCLUDES = [                          # 全局排除规则
+     "Caches",
+     "__pycache__",
+     "node_modules",
 ]
 ```
 
@@ -166,16 +166,26 @@ syncmac v2.5.0
 
 确保有源路径的读取权限和目标路径的写入权限。
 
+### InterruptedError (errno 4)
+
+macOS 下某些系统目录（如 CrashReporter）在信号中断时可能导致 `os.listdir()` 抛出 `InterruptedError`。这是非致命错误，工具会自动跳过该目录继续扫描。
+
 ## 版本历史
 
+- **v2.5.3** (2026-04-23) - 优化显示和同步流程
+      - 改进：优化终端显示和同步流程
+
+- **v2.5.2** (2026-04-23) - 优化显示信息
+      - 改进：继续优化终端显示效果
+
 - **v2.5.1** (2026-04-24) - 修复多行显示问题
-    - 修复：解决大文件传输时偶尔出现多行"正在同步..."的问题
-    - 原理：在状态变化时使用 force=True 强制更新显示，减少与后台 spinner 线程的竞争窗口
+      - 修复：解决大文件传输时偶尔出现多行"正在同步..."的问题
+      - 原理：在状态变化时使用 force=True 强制更新显示，减少与后台 spinner 线程的竞争窗口
 
 - **v2.5.0** (2026-04-23) - 简化显示逻辑
-    - 修复：回到最简单的方案，每次都清除并重新打印所有内容
-    - 改进：分离主状态行和文件列表区域的显示管理
-    - 效果：代码简洁，逻辑清晰，易于维护
+      - 修复：回到最简单的方案，每次都清除并重新打印所有内容
+      - 改进：分离主状态行和文件列表区域的显示管理
+      - 效果：代码简洁，逻辑清晰，易于维护
 
 - **v2.3.x** - 显示阶段分隔优化（完整空行分隔、单行动态更新等）
 
